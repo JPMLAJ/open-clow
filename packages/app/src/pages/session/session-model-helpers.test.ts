@@ -52,7 +52,7 @@ describe("resetSessionModel", () => {
 })
 
 describe("syncPromptModel", () => {
-  test("stores the effective session model in prompt state", () => {
+  test("stores the selected session variant in prompt state", () => {
     const calls: unknown[] = []
 
     syncPromptModel(
@@ -60,7 +60,7 @@ describe("syncPromptModel", () => {
         model: {
           current: () => ({ id: "claude-sonnet-4", provider: { id: "anthropic" } }),
           set() {},
-          variant: { current: () => "high", set() {} },
+          variant: { selected: () => undefined, set() {}, clear() {} },
         },
       },
       {
@@ -71,7 +71,7 @@ describe("syncPromptModel", () => {
       },
     )
 
-    expect(calls).toEqual([{ providerID: "anthropic", modelID: "claude-sonnet-4", variant: "high" }])
+    expect(calls).toEqual([{ providerID: "anthropic", modelID: "claude-sonnet-4", variant: undefined }])
   })
 
   test("does not rewrite an unchanged prompt model", () => {
@@ -83,7 +83,7 @@ describe("syncPromptModel", () => {
         model: {
           current: () => ({ id: model.modelID, provider: { id: model.providerID } }),
           set() {},
-          variant: { current: () => model.variant, set() {} },
+          variant: { selected: () => model.variant, set() {}, clear() {} },
         },
       },
       {
@@ -107,8 +107,9 @@ describe("restorePromptModel", () => {
           current: () => ({ id: "gpt", provider: { id: "openai" } }),
           set: (model) => calls.push(model),
           variant: {
-            current: () => undefined,
+            selected: () => undefined,
             set: (variant) => calls.push(variant),
+            clear: () => calls.push("clear"),
           },
         },
       },
@@ -124,6 +125,58 @@ describe("restorePromptModel", () => {
     expect(calls).toEqual([{ providerID: "anthropic", modelID: "claude" }, "high"])
   })
 
+  test("restores an inherited variant without selecting Default", () => {
+    const calls: unknown[] = []
+    const restored = restorePromptModel(
+      {
+        model: {
+          current: () => ({ id: "gpt", provider: { id: "openai" } }),
+          set: (model) => calls.push(model),
+          variant: {
+            selected: () => null,
+            set: (variant) => calls.push(variant),
+            clear: () => calls.push("clear"),
+          },
+        },
+      },
+      {
+        model: {
+          current: () => ({ providerID: "anthropic", modelID: "claude", variant: undefined }),
+          set() {},
+        },
+      },
+    )
+
+    expect(restored).toBe(true)
+    expect(calls).toEqual([{ providerID: "anthropic", modelID: "claude" }, "clear"])
+  })
+
+  test("restores an explicit Default variant", () => {
+    const calls: unknown[] = []
+    const restored = restorePromptModel(
+      {
+        model: {
+          current: () => ({ id: "gpt", provider: { id: "openai" } }),
+          set: (model) => calls.push(model),
+          variant: {
+            selected: () => undefined,
+            set: (variant) => calls.push(variant),
+            clear: () => calls.push("clear"),
+          },
+        },
+      },
+      {
+        model: {
+          current: () => ({ providerID: "anthropic", modelID: "claude", variant: null }),
+          set() {},
+        },
+      },
+    )
+
+    expect(restored).toBe(true)
+    expect(calls).toEqual([{ providerID: "anthropic", modelID: "claude" }, undefined])
+  })
+
   test("does nothing without a persisted prompt model", () => {
     const calls: unknown[] = []
     const restored = restorePromptModel(
@@ -132,8 +185,9 @@ describe("restorePromptModel", () => {
           current: () => ({ id: "gpt", provider: { id: "openai" } }),
           set: (model) => calls.push(model),
           variant: {
-            current: () => undefined,
+            selected: () => undefined,
             set: (variant) => calls.push(variant),
+            clear: () => calls.push("clear"),
           },
         },
       },
