@@ -100,12 +100,20 @@ import { Persist, persisted } from "@/utils/persist"
 import { extractPromptFromParts } from "@/utils/prompt"
 import { formatServerError, isLocalSessionNotFoundError, isSessionNotFoundError } from "@/utils/server-errors"
 import { legacySessionHref, requireServerKey, sessionHref } from "@/utils/session-route"
+import { normalizeSessionMessages } from "@/utils/session-message"
+import { restoreTarget, type RevertPreviewState } from "@/pages/session/timeline/revert"
+import { revertPreviewFromMessages, unsupportedServerRequest } from "@opencode-ai/core/util/revert-boundary"
 import { useUsageExceededDialogs } from "./session/usage-exceeded-dialogs"
 import { createSessionOwnership } from "./session/session-ownership"
 import { createSessionLineage } from "./session/session-lineage"
 
 type FollowupItem = FollowupDraft & { id: string }
 type FollowupEdit = Pick<FollowupItem, "id" | "prompt" | "context">
+type RevertPreview = {
+  userCount: number
+  nextMessageID?: string
+  items: { id: string; text: string }[]
+}
 const emptyFollowups: FollowupItem[] = []
 
 type ChangeMode = "git" | "branch" | "turn"
@@ -544,8 +552,9 @@ export default function Page() {
   })
   const activeTab = tabState.activeTab
   const activeFileTab = tabState.activeFileTab
-  const revertMessageID = createMemo(() => info()?.revert?.messageID)
-  const timeline = createTimelineModel({ sessionID: () => params.id, revertMessageID })
+  const revertInfo = createMemo(() => info()?.revert)
+  const revertMessageID = createMemo(() => revertInfo()?.messageID)
+  const timeline = createTimelineModel({ sessionID: () => params.id, revert: revertInfo })
   const historyLoading = timeline.history.loading
   const historyMore = timeline.history.more
   const lastUserMessage = timeline.lastUserMessage
@@ -554,6 +563,11 @@ export default function Page() {
   const sessionSync = timeline.resource
   const userMessages = timeline.userMessages
   const visibleUserMessages = timeline.visibleUserMessages
+  const currentRevertPreview = createMemo(() => {
+    const id = params.id
+    if (!id) return
+    return sync().data.revert_preview[id]
+  })
 
   createEffect(() => {
     const tab = activeFileTab()
@@ -891,6 +905,42 @@ export default function Page() {
 
   const hasScrollGesture = () => Date.now() - ui.scrollGesture < scrollGestureWindowMs
 
+  const [revertPreview, setRevertPreview] = createSignal<RevertPreview>()
+  let revertPreviewEpoch = 0
+  const loadV1RevertPreview = async (sessionID: string) => {
+    const revert = info()?.revert
+    if (!revert) return
+    try {
+      const preview = await sdk().client.session.revertPreview({ sessionID }, { throwOnError: false })
+      if (preview.response.status !== 404 && preview.response.status !== 405) {
+        if (preview.error) throw preview.error
+        return preview.data ?? undefined
+      }
+    } catch (error) {
+      if (!unsupportedServerRequest(error)) throw error
+    }
+    const result = await sdk().client.session.messages({ sessionID }, { throwOnError: true })
+    return revertPreviewFromMessages(result.data ?? [], revert)
+  }
+  createEffect(
+    on(
+      () => [params.id, revertMessageID(), serverSDK().protocolKind()] as const,
+      ([sessionID, revert, protocol]) => {
+        const epoch = ++revertPreviewEpoch
+        setRevertPreview(undefined)
+        if (!sessionID || !revert || protocol !== "v1") return
+        void loadV1RevertPreview(sessionID)
+          .then((result) => {
+            if (epoch !== revertPreviewEpoch) return
+            setRevertPreview(result)
+          })
+          .catch(() => {
+            if (epoch !== revertPreviewEpoch) return
+            setRevertPreview(undefined)
+          })
+      },
+    ),
+  )
   createEffect(
     on(
       () => {
@@ -1137,12 +1187,26 @@ export default function Page() {
   }
 
   useComposerCommands()
+  const redoPreview = createMemo<RevertPreviewState>(() => {
+    const protocol = serverSDK().protocolKind()
+    if (!protocol) return { ready: false }
+    if (protocol === "v1") {
+      const preview = revertPreview()
+      if (!preview) return { ready: false }
+      return { ready: true, nextMessageID: preview.nextMessageID }
+    }
+    const preview = currentRevertPreview()
+    if (!preview) return { ready: false }
+    return { ready: true, nextMessageID: preview.nextMessageID }
+  })
+
   useSessionCommands({
     navigateMessageByOffset,
     setActiveMessage,
     focusInput,
     review: reviewTab,
     fileBrowser: () => newSessionDesign() && isDesktop() && !!params.id,
+    revertPreview: redoPreview,
   })
   command.register("session-palette", () => [
     {
@@ -1674,14 +1738,27 @@ export default function Page() {
       attachmentName: language.t("common.attachment"),
     })
 
-  const line = (id: string) => {
-    const text = draft(id)
-      .map((part) => (part.type === "image" ? `[image:${part.filename}]` : part.content))
-      .join("")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text
-    return `[${language.t("common.attachment")}]`
+  const loadPromptDraft = async (sessionID: string, id: string) => {
+    const parts = sync().data.part[id]
+    if (parts) {
+      return extractPromptFromParts(parts, {
+        directory: sdk().directory,
+        attachmentName: language.t("common.attachment"),
+      })
+    }
+    if ((await sdk().protocol) !== "v1") {
+      const message = await serverSDK().currentApi.session.message({ sessionID, messageID: id })
+      const normalized = normalizeSessionMessages(sessionID, [message])
+      return extractPromptFromParts(normalized.parts.get(id) ?? [], {
+        directory: sdk().directory,
+        attachmentName: language.t("common.attachment"),
+      })
+    }
+    const result = await sdk().client.session.message({ sessionID, messageID: id })
+    return extractPromptFromParts(result.data?.parts ?? [], {
+      directory: sdk().directory,
+      attachmentName: language.t("common.attachment"),
+    })
   }
 
   const fail = (err: unknown) => {
@@ -1692,15 +1769,11 @@ export default function Page() {
     })
   }
 
-  const merge = (next: NonNullable<ReturnType<typeof info>>, target = sync()) => target.session.remember(next)
-
-  const roll = (sessionID: string, next: NonNullable<ReturnType<typeof info>>["revert"], target = sync()) => {
-    const session = target.session.get(sessionID)
-    if (!session) return
-    target.session.remember({ ...session, revert: next })
-  }
-
   const busy = (sessionID: string) => sync().data.session_working(sessionID)
+  const rememberRevert = (sessionID: string, revert: NonNullable<ReturnType<typeof info>>["revert"]) => {
+    const current = sync().session.get(sessionID)
+    if (current) sync().session.remember({ ...current, revert })
+  }
 
   const queuedFollowups = createMemo(() => {
     const id = params.id
@@ -1827,18 +1900,13 @@ export default function Page() {
   const revertMutation = useMutation(() => ({
     mutationFn: async (input: { sessionID: string; messageID: string }) => {
       const session = sdk().api.session
-      const target = sync()
-      const last = target.session.get(input.sessionID)?.revert
       const value = draft(input.messageID)
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
-        optimistic: (prompt) => {
-          roll(input.sessionID, { messageID: input.messageID }, target)
-          prompt.set(value)
-        },
+        optimistic: (prompt) => prompt.set(value),
         request: () => halt(input.sessionID).then(() => session.revert.stage(input)),
-        complete: () => undefined,
-        rollback: () => roll(input.sessionID, last, target),
+        complete: (revert) => rememberRevert(input.sessionID, revert),
+        rollback: () => {},
         fail,
       })
     },
@@ -1850,26 +1918,29 @@ export default function Page() {
       if (!sessionID) return
 
       const session = sdk().api.session
-      const target = sync()
-      const next = userMessages().find((item) => item.id > id)
-      const last = target.session.get(sessionID)?.revert
+      const preview = (await sdk().protocol) === "v1" ? revertPreview() : currentRevertPreview()
+      if (!preview?.items.length) throw new Error("Failed to load revert preview")
+      const next = restoreTarget(preview, id)
+      if (next === undefined) throw new Error("Restore target missing from revert preview")
+      const nextDraft = next ? await loadPromptDraft(sessionID, next).catch(() => undefined) : undefined
+      if (next && !nextDraft) throw new Error("Failed to load next restore draft")
 
       await runPromptRollbackMutation({
         capturePrompt: prompt.capture,
         optimistic: (promptSession) => {
-          roll(sessionID, next ? { messageID: next.id } : undefined, target)
-          if (next) {
-            promptSession.set(draft(next.id))
-            return
-          }
-          promptSession.reset()
+          if (next) promptSession.set(nextDraft ?? [])
+          else promptSession.reset()
         },
-        request: () =>
-          !next
-            ? halt(sessionID).then(() => session.revert.clear({ sessionID }))
-            : halt(sessionID).then(() => session.revert.stage({ sessionID, messageID: next.id }).then(() => undefined)),
-        complete: () => undefined,
-        rollback: () => roll(sessionID, last, target),
+        request: async () => {
+          await halt(sessionID)
+          if (!next) {
+            await session.revert.clear({ sessionID })
+            return undefined
+          }
+          return session.revert.stage({ sessionID, messageID: next })
+        },
+        complete: (revert) => rememberRevert(sessionID, revert),
+        rollback: () => {},
         fail,
       })
     },
@@ -1889,11 +1960,8 @@ export default function Page() {
   }
 
   const rolled = createMemo(() => {
-    const id = revertMessageID()
-    if (!id) return []
-    return userMessages()
-      .filter((item) => item.id >= id)
-      .map((item) => ({ id: item.id, text: line(item.id) }))
+    if (serverSDK().protocolKind() === "v1") return revertPreview()?.items ?? []
+    return currentRevertPreview()?.items ?? []
   })
 
   // attachment bytes are embedded as a data URL, so downloading always works;
