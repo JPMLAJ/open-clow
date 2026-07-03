@@ -1798,79 +1798,65 @@ OpenCode Zen is a list of tested and verified models provided by the OpenCode te
 
 ### QVAC
 
-You can configure opencode to use local models through [QVAC](https://qvac.tether.io), an open-source runtime for local-first, peer-to-peer AI. QVAC exposes an OpenAI-compatible HTTP server via `qvac serve openai`, and the [`@qvac/ai-sdk-provider`](https://www.npmjs.com/package/@qvac/ai-sdk-provider) package wraps it as a branded provider.
+You can run opencode against local models through [QVAC](https://qvac.tether.io), an open-source runtime for local-first, peer-to-peer AI.
 
 :::tip
-Once QVAC lands in [models.dev](https://models.dev), it appears automatically in the `/connect` list — the manual config below is the explicit equivalent and is useful for pinning models and context limits.
+Use the [`@qvac/opencode-plugin`](https://www.npmjs.com/package/@qvac/opencode-plugin) package for OpenCode. It starts a managed local QVAC server, registers the `qvac` provider, and selects a local model for the project.
 :::
 
-First, install [`@qvac/cli`](https://www.npmjs.com/package/@qvac/cli) and start a server. Preload the model alias you reference in `opencode.json`; QVAC queues same-model completion requests, so opencode's background title, summary, and compaction calls can share the same local model instead of requiring a second model file.
+Add the plugin to your project config:
 
-```json title="qvac.config.json"
+```json title="opencode.json" {3}
 {
-  "serve": {
-    "models": {
-      "gpt-oss-20b": {
-        "model": "GPT_OSS_20B_INST_Q4_K_M",
-        "preload": true,
-        "config": {
-          "ctx_size": 32768
-        }
-      }
-    }
-  }
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": ["@qvac/opencode-plugin"]
 }
 ```
 
+Then start opencode as usual:
+
 ```bash
-npm i -g @qvac/cli
-qvac serve openai
+opencode
 ```
 
-Then point opencode at it:
+OpenCode automatically installs npm plugins on startup. The QVAC plugin brings up a managed `qvac serve` process in the background and points opencode at it. The default model is `qvac/qwen3.5-9b`.
 
-```json title="opencode.json" "qvac" {5, 6, 8, 11-12, 18, 25-26}
+To choose a different model or tune the context window, pass plugin options:
+
+```json title="opencode.json" {3-12}
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "qvac": {
-      "npm": "@qvac/ai-sdk-provider",
-      "name": "QVAC (local)",
-      "options": {
-        "baseURL": "http://127.0.0.1:11434/v1",
-        "apiKey": "qvac"
-      },
-      "models": {
-        "gpt-oss-20b": {
-          "name": "GPT-OSS 20B (local)",
-          "limit": {
-            "context": 32768,
-            "output": 8192
-          }
-        }
+  "plugin": [
+    [
+      "@qvac/opencode-plugin",
+      {
+        "model": "GPT_OSS_20B_INST_Q4_K_M",
+        "ctxSize": 32768,
+        "reasoningBudget": -1,
+        "tools": true
       }
-    }
-  },
-  "model": "qvac/gpt-oss-20b",
-  "small_model": "qvac/gpt-oss-20b"
+    ]
+  ]
 }
 ```
 
 In this example:
 
-- `qvac` is the custom provider ID. This can be any string you want.
-- `npm` specifies the package to use for this provider — `@qvac/ai-sdk-provider`, the branded QVAC wrapper around `@ai-sdk/openai-compatible`.
-- `options.baseURL` is the endpoint for your local `qvac serve` (set this to match your serve port). Note that `qvac serve openai` defaults to port `11434` — the same default as Ollama. If you run both, pass `--port` to one of them and update `baseURL` to match.
-- `options.apiKey` can be any non-empty string — `qvac serve` does not validate it, but some clients refuse to send a request without an `Authorization` header.
-- The model ID (`gpt-oss-20b`) must match the **serve alias** in `qvac.config.json` — that alias is what the provider sends as the OpenAI `model` field.
-- `model` is the main chat model; `small_model` is the model opencode uses for titles, summarization, and compaction. Pointing both at the same QVAC alias is supported; if you want those utility calls to avoid waiting behind a long chat response, add a second lighter model alias and point `small_model` at it.
+- `model` accepts friendly ids such as `qwen3.5-9b` and raw QVAC model constants such as `GPT_OSS_20B_INST_Q4_K_M`.
+- `ctxSize` sets the server context window. Agent prompts and tool schemas need a large context window; 32768 is a good starting point.
+- `reasoningBudget: -1` leaves reasoning enabled. Set it to `0` if you want to suppress reasoning for models that support it.
+- `tools: true` enables the tool-calling chat template.
 
 :::note
-QVAC's LLM `ctx_size` defaults to 1024 tokens — too small for an agent's tool definitions and system prompt. Set it explicitly in `qvac.config.json`, and set `reasoning_budget: 0` for reasoning-tuned models such as Qwen3.5 if you want to suppress `<think>` blocks that opencode would otherwise render verbatim.
+The plugin sets both the main model and `small_model` to `qvac/<model>` by default, so title, summary, and compaction calls use the same local QVAC model. QVAC queues same-model completion requests, so a second local model is optional.
 :::
 
 :::tip
-Local tool-calling quality is bounded by the model. Small Qwen3.5 models are a fast, low-footprint starting point but won't reliably **invoke tools**; for real agent workflows, use a larger agent-tuned model such as `gpt-oss-20b`.
+Local tool-calling quality is bounded by the model. `qwen3.5-9b` is the default friendly id; for more demanding agent workflows, use a larger model such as `GPT_OSS_20B_INST_Q4_K_M` if your machine can keep it warm.
+:::
+
+:::note[Advanced]
+If you already run `qvac serve openai` yourself, you can also configure QVAC as a custom OpenAI-compatible provider with `@qvac/ai-sdk-provider`. The plugin is recommended for normal OpenCode usage because it manages the server lifecycle and provider setup for you.
 :::
 
 ---
