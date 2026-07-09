@@ -56,7 +56,9 @@ function bind(hostname: string, port: number, password: string) {
       return ServerInfo.connectionURLs(`http://${host}:${address.port}`, hostname)
     }).pipe(
       Layer.flatMap((context) =>
-        HttpServer.serve(Context.get(context, HttpRouter.HttpRouter).asHttpEffect(), HttpMiddleware.logger),
+        HttpServer.serve(Context.get(context, HttpRouter.HttpRouter).asHttpEffect(), HttpMiddleware.logger).pipe(
+          Layer.provide(Layer.succeedContext(context)),
+        ),
       ),
       Layer.provideMerge(NodeHttpServer.layer(() => server, { port, host: hostname })),
     ),

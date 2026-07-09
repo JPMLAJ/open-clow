@@ -1,5 +1,10 @@
 import { describe, expect } from "bun:test"
-import { DateTime, Effect, Fiber, Layer, Schema, Stream } from "effect"
+import { DateTime, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
+import {
+  ATTR_OPENCODE_LINK_TYPE,
+  ATTR_OPENCODE_SUBAGENT_AGENT_NAME,
+  ATTR_OPENCODE_SUBAGENT_SESSION_ID,
+} from "@opencode-ai/core/observability/semconv"
 import { Money } from "@opencode-ai/schema/money"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -25,6 +30,7 @@ import { PluginSupervisor } from "@opencode-ai/core/plugin/supervisor"
 import { SubagentTool } from "@opencode-ai/core/tool/subagent"
 import { ToolRegistry } from "@opencode-ai/core/tool/registry"
 import { ToolOutputStore } from "@opencode-ai/core/tool-output-store"
+import { SessionTelemetry } from "@opencode-ai/core/observability/session"
 import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { executeTool, settleTool, testModel, toolIdentity, waitForTool } from "./lib/tool"
@@ -33,6 +39,11 @@ const childText = "child final response"
 const childModel = ModelV2.Ref.make({ id: ModelV2.ID.make("child"), providerID: ProviderV2.ID.make("test") })
 const parentModel = ModelV2.Ref.make({ id: ModelV2.ID.make("parent"), providerID: ProviderV2.ID.make("test") })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+const resumedContexts: Array<{
+  readonly sessionID: SessionV2.ID
+  readonly parent: Tracer.AnySpan | null | undefined
+  readonly links: ReadonlyArray<Tracer.SpanLink>
+}> = []
 
 const outputSessionID = (value: unknown) => Schema.decodeUnknownSync(SubagentTool.Output)(value).sessionID
 
@@ -79,7 +90,15 @@ const executionNode = makeGlobalNode({
       })
       return SessionExecution.Service.of({
         active: Effect.succeed(new Set()),
-        resume: complete,
+        resume: (sessionID) =>
+          Effect.gen(function* () {
+            resumedContexts.push({
+              sessionID,
+              parent: yield* SessionTelemetry.TraceParent,
+              links: yield* SessionTelemetry.TraceLinks,
+            })
+            return yield* complete(sessionID)
+          }),
         wake: () => Effect.void,
         interrupt: () => Effect.void,
         awaitIdle: (sessionID) => complete(sessionID).pipe(Effect.exit, Effect.asVoid),
@@ -146,6 +165,7 @@ describe("SubagentTool", () => {
           const locations = yield* LocationServiceMap.Service
           const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
           yield* waitForTool(registry, SubagentTool.name)
+          resumedContexts.length = 0
           expect((yield* registry.materialize({ model: testModel })).definitions.map((tool) => tool.name)).toContain(
             SubagentTool.name,
           )
@@ -180,6 +200,14 @@ describe("SubagentTool", () => {
           const locations = yield* LocationServiceMap.Service
           const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
           yield* waitForTool(registry, SubagentTool.name)
+          const spans: Tracer.NativeSpan[] = []
+          const tracer = Tracer.make({
+            span(options) {
+              const span = new Tracer.NativeSpan(options)
+              spans.push(span)
+              return span
+            },
+          })
 
           const settled = yield* settleTool(registry, {
             sessionID: parent.id,
@@ -190,7 +218,7 @@ describe("SubagentTool", () => {
               name: SubagentTool.name,
               input: { agent: "reviewer", description: "review", prompt: "review this" },
             },
-          })
+          }).pipe(Effect.provideService(Tracer.Tracer, tracer))
 
           expect(settled.output?.structured).toMatchObject({ status: "completed", output: childText })
           const child = yield* sessions.get(outputSessionID(settled.output?.structured))
@@ -200,6 +228,12 @@ describe("SubagentTool", () => {
             agent: "reviewer",
             model: childModel,
           })
+          const span = spans.find((span) => span.name === "execute_tool subagent")
+          expect(span?.attributes.get(ATTR_OPENCODE_SUBAGENT_AGENT_NAME)).toBe("reviewer")
+          expect(span?.attributes.get(ATTR_OPENCODE_SUBAGENT_SESSION_ID)).toBe(child.id)
+          const resumed = resumedContexts.find((context) => context.sessionID === child.id)
+          expect(resumed?.parent?.spanId).toBe(span?.spanId)
+          expect(resumed?.links).toEqual([])
 
           const fallback = yield* settleTool(registry, {
             sessionID: parent.id,
@@ -264,6 +298,15 @@ describe("SubagentTool", () => {
           const locations = yield* LocationServiceMap.Service
           const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
           yield* waitForTool(registry, SubagentTool.name)
+          resumedContexts.length = 0
+          const spans: Tracer.NativeSpan[] = []
+          const tracer = Tracer.make({
+            span(options) {
+              const span = new Tracer.NativeSpan(options)
+              spans.push(span)
+              return span
+            },
+          })
           const events = yield* EventV2.Service
           const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
             Stream.filter((event) => event.data.sessionID === parent.id && event.data.input.type === "synthetic"),
@@ -281,7 +324,7 @@ describe("SubagentTool", () => {
               name: SubagentTool.name,
               input: { agent: "reviewer", description: "background review", prompt: "review", background: true },
             },
-          })
+          }).pipe(Effect.provideService(Tracer.Tracer, tracer))
           const childID = outputSessionID(settled.output?.structured)
           expect(settled.output?.structured).toMatchObject({ status: "running" })
 
@@ -293,6 +336,14 @@ describe("SubagentTool", () => {
           expect(synthetic).toHaveLength(1)
           expect(synthetic[0]?.text).toContain(`<subagent id="${childID}" state="completed"`)
           expect(synthetic[0]?.text).toContain(childText)
+          const resumed = resumedContexts.find((context) => context.sessionID === childID)
+          expect(resumed?.parent).toBeNull()
+          const span = spans.find((span) => span.name === "execute_tool subagent")
+          expect(span).toBeDefined()
+          if (!span) return
+          expect(resumed?.links).toHaveLength(1)
+          expect(resumed?.links[0]?.span.spanId).toBe(span.spanId)
+          expect(resumed?.links[0]?.attributes[ATTR_OPENCODE_LINK_TYPE]).toBe("subagent")
         }),
       ),
     ),
