@@ -3,6 +3,7 @@ export * as SessionTitle from "./title"
 import { LLM, LLMClient, LLMError, LLMEvent, Message, type LLMRequest } from "@opencode-ai/ai"
 import { Context, DateTime, Effect, Layer, Stream } from "effect"
 import { AgentV2 } from "../agent"
+import { Catalog } from "../catalog"
 import { Database } from "../database/database"
 import { EventV2 } from "../event"
 import { makeLocationNode } from "../effect/app-node"
@@ -22,6 +23,7 @@ type Dependencies = {
   }
   readonly agents: AgentV2.Interface
   readonly models: SessionRunnerModel.Interface
+  readonly catalog: Catalog.Interface
 }
 
 export interface Interface {
@@ -46,7 +48,14 @@ const make = (dependencies: Dependencies) => {
     const resolved = yield* (
       agent.model
         ? dependencies.models.resolve({ ...session, model: agent.model })
-        : dependencies.models.resolve(session)
+        : Effect.gen(function* () {
+            const providerID = session.model?.providerID ?? (yield* dependencies.catalog.model.default())?.providerID
+            const small = providerID ? yield* dependencies.catalog.model.small(providerID) : undefined
+            if (!small) return yield* dependencies.models.resolve(session)
+            return yield* dependencies.models
+              .resolveCatalogModel(session, small)
+              .pipe(Effect.catch(() => dependencies.models.resolve(session)))
+          })
     ).pipe(Effect.catch(() => Effect.succeed(undefined)))
     if (!resolved) return
     const chunks: string[] = []
@@ -92,8 +101,9 @@ export const layer = Layer.effect(
     const llm = yield* LLMClient.Service
     const agents = yield* AgentV2.Service
     const models = yield* SessionRunnerModel.Service
+    const catalog = yield* Catalog.Service
     const database = yield* Database.Service
-    const title = make({ events, llm, agents, models })
+    const title = make({ events, llm, agents, models, catalog })
     return Service.of({
       generateForFirstPrompt: (session) => title.generateForFirstPrompt(database.db, session),
     })
@@ -103,5 +113,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [EventV2.node, llmClient, AgentV2.node, SessionRunnerModel.node, Database.node],
+  deps: [EventV2.node, llmClient, AgentV2.node, SessionRunnerModel.node, Catalog.node, Database.node],
 })

@@ -2,11 +2,14 @@ import { expect } from "bun:test"
 import { LLMClient, LLMEvent, Model, type LLMRequest } from "@opencode-ai/ai"
 import { OpenAIChat } from "@opencode-ai/ai/protocols"
 import { AgentV2 } from "@opencode-ai/core/agent"
+import { Catalog } from "@opencode-ai/core/catalog"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { llmClient } from "@opencode-ai/core/effect/app-node-platform"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2 } from "@opencode-ai/core/event"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionEvent } from "@opencode-ai/core/session/event"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -20,10 +23,12 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { AbsolutePath } from "@opencode-ai/core/schema"
-import { DateTime, Effect, Layer, Stream } from "effect"
+import { Effect, Layer, Stream } from "effect"
 import { testEffect } from "./lib/effect"
 
 let requests: LLMRequest[] = []
+let resolvedModels: Array<{ id: string; provider: string } | undefined> = []
+let failSmallResolve = false
 const model = Model.make({
   id: "title-model",
   provider: "test",
@@ -38,7 +43,35 @@ const client = Layer.mock(LLMClient.Service)({
   generate: () => Effect.die("unused"),
 })
 const models = Layer.mock(SessionRunnerModel.Service)({
-  resolve: () => Effect.succeed(SessionRunnerModel.resolved(model)),
+  resolve: (session) => {
+    resolvedModels.push(session.model ? { id: session.model.id, provider: session.model.providerID } : undefined)
+    if (failSmallResolve && session.model?.id === "mini") {
+      return Effect.fail(new Error("small unavailable") as never)
+    }
+    const selected = session.model
+      ? Model.make({
+          id: session.model.id,
+          provider: session.model.providerID,
+          route: OpenAIChat.route.with({ limits: { context: 10_000, output: 1_000 } }),
+        })
+      : model
+    return Effect.succeed(SessionRunnerModel.resolved(selected))
+  },
+  resolveCatalogModel: (session, selected) => {
+    resolvedModels.push({ id: selected.id, provider: selected.providerID })
+    if (failSmallResolve && selected.id === ModelV2.ID.make("mini")) {
+      return Effect.fail(new Error("small unavailable") as never)
+    }
+    return Effect.succeed(
+      SessionRunnerModel.resolved(
+        Model.make({
+          id: selected.id,
+          provider: selected.providerID,
+          route: OpenAIChat.route.with({ limits: { context: 10_000, output: 1_000 } }),
+        }),
+      ),
+    )
+  },
 })
 const it = testEffect(
   AppNodeBuilder.build(
@@ -48,6 +81,7 @@ const it = testEffect(
       SessionProjector.node,
       SessionStore.node,
       AgentV2.node,
+      Catalog.node,
       SessionTitle.node,
     ]),
     [
@@ -57,7 +91,10 @@ const it = testEffect(
   ),
 )
 
-const insertSession = (id: SessionV2.ID) =>
+const insertSession = (
+  id: SessionV2.ID,
+  model?: { id: string; providerID: string },
+) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     yield* db
@@ -75,6 +112,14 @@ const insertSession = (id: SessionV2.ID) =>
         directory: "/project",
         title: "New session - fake",
         version: "test",
+        ...(model
+          ? {
+              model: {
+                id: ModelV2.ID.make(model.id),
+                providerID: ProviderV2.ID.make(model.providerID),
+              },
+            }
+          : {}),
       })
       .onConflictDoNothing()
       .run()
@@ -96,17 +141,47 @@ const prompt = (sessionID: SessionV2.ID, text: string) =>
     })
   })
 
-it.effect("generates a title from the sole user message and renames the session", () =>
+const enableTitleAgent = (model?: { id: string; providerID: string }) =>
   Effect.gen(function* () {
-    requests = []
     const agentService = yield* AgentV2.Service
     yield* agentService.transform((editor) => {
       editor.update(AgentV2.ID.make("title"), (agent) => {
         agent.mode = "primary"
         agent.hidden = true
         agent.system = "You are a title generator."
+        if (model) {
+          agent.model = {
+            id: ModelV2.ID.make(model.id),
+            providerID: ProviderV2.ID.make(model.providerID),
+          }
+        }
       })
     })
+  })
+
+const seedSmallModel = () =>
+  Effect.gen(function* () {
+    const catalog = yield* Catalog.Service
+    const providerID = ProviderV2.ID.make("test")
+    yield* catalog.transform((catalog) => {
+      catalog.provider.update(providerID, () => {})
+      catalog.model.update(providerID, ModelV2.ID.make("main"), (model) => {
+        model.time.released = Date.now()
+      })
+      catalog.model.update(providerID, ModelV2.ID.make("mini"), (model) => {
+        model.enabled = false
+        model.family = ModelV2.Family.make("gpt-nano")
+        model.time.released = Date.now()
+      })
+      catalog.model.small.set(providerID, ModelV2.ID.make("mini"))
+    })
+  })
+
+it.effect("generates a title from the sole user message and renames the session", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    yield* enableTitleAgent()
     const sessionID = SessionV2.ID.make("ses_title_generate")
     yield* insertSession(sessionID)
     yield* prompt(sessionID, "Help me debug the failing build")
@@ -133,17 +208,130 @@ it.effect("generates a title from the sole user message and renames the session"
   }),
 )
 
+it.effect("prefers the catalog small model over the session model", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    yield* enableTitleAgent()
+    yield* seedSmallModel()
+    const sessionID = SessionV2.ID.make("ses_title_small_model")
+    yield* insertSession(sessionID, { id: "main", providerID: "test" })
+    yield* prompt(sessionID, "Help me debug the failing build")
+
+    const store = yield* SessionStore.Service
+    const session = yield* store
+      .get(sessionID)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die("session missing"))))
+    const title = yield* SessionTitle.Service
+    yield* title.generateForFirstPrompt(session)
+
+    expect(resolvedModels).toEqual([{ id: "mini", provider: "test" }])
+    expect(String(requests[0]?.model.id)).toBe("mini")
+  }),
+)
+
+it.effect("prefers the title agent model over the catalog small model", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    yield* enableTitleAgent({ id: "agent-title", providerID: "test" })
+    yield* seedSmallModel()
+    const sessionID = SessionV2.ID.make("ses_title_agent_model")
+    yield* insertSession(sessionID, { id: "main", providerID: "test" })
+    yield* prompt(sessionID, "Help me debug the failing build")
+
+    const store = yield* SessionStore.Service
+    const session = yield* store
+      .get(sessionID)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die("session missing"))))
+    const title = yield* SessionTitle.Service
+    yield* title.generateForFirstPrompt(session)
+
+    expect(resolvedModels).toEqual([{ id: "agent-title", provider: "test" }])
+    expect(String(requests[0]?.model.id)).toBe("agent-title")
+  }),
+)
+
+it.effect("falls back to the session model when no small model exists", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    failSmallResolve = false
+    yield* enableTitleAgent()
+    const sessionID = SessionV2.ID.make("ses_title_session_fallback")
+    yield* insertSession(sessionID, { id: "main", providerID: "test" })
+    yield* prompt(sessionID, "Help me debug the failing build")
+
+    const store = yield* SessionStore.Service
+    const session = yield* store
+      .get(sessionID)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die("session missing"))))
+    const title = yield* SessionTitle.Service
+    yield* title.generateForFirstPrompt(session)
+
+    expect(resolvedModels).toEqual([{ id: "main", provider: "test" }])
+    expect(String(requests[0]?.model.id)).toBe("main")
+  }),
+)
+
+it.effect("falls back to the session model when small model resolution fails", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    failSmallResolve = true
+    yield* enableTitleAgent()
+    yield* seedSmallModel()
+    const sessionID = SessionV2.ID.make("ses_title_small_resolve_fail")
+    yield* insertSession(sessionID, { id: "main", providerID: "test" })
+    yield* prompt(sessionID, "Help me debug the failing build")
+
+    const store = yield* SessionStore.Service
+    const session = yield* store
+      .get(sessionID)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die("session missing"))))
+    const title = yield* SessionTitle.Service
+    yield* title.generateForFirstPrompt(session)
+
+    expect(resolvedModels).toEqual([
+      { id: "mini", provider: "test" },
+      { id: "main", provider: "test" },
+    ])
+    expect(String(requests[0]?.model.id)).toBe("main")
+  }),
+)
+
+it.effect("uses the catalog default provider when the session has no model", () =>
+  Effect.gen(function* () {
+    requests = []
+    resolvedModels = []
+    failSmallResolve = false
+    yield* enableTitleAgent()
+    yield* seedSmallModel()
+    const catalog = yield* Catalog.Service
+    yield* catalog.transform((catalog) => {
+      catalog.model.default.set(ProviderV2.ID.make("test"), ModelV2.ID.make("main"))
+    })
+    const sessionID = SessionV2.ID.make("ses_title_default_provider")
+    yield* insertSession(sessionID)
+    yield* prompt(sessionID, "Help me debug the failing build")
+
+    const store = yield* SessionStore.Service
+    const session = yield* store
+      .get(sessionID)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die("session missing"))))
+    const title = yield* SessionTitle.Service
+    yield* title.generateForFirstPrompt(session)
+
+    expect(resolvedModels).toEqual([{ id: "mini", provider: "test" }])
+    expect(String(requests[0]?.model.id)).toBe("mini")
+  }),
+)
+
 it.effect("does not generate once a second user message exists", () =>
   Effect.gen(function* () {
     requests = []
-    const agentService = yield* AgentV2.Service
-    yield* agentService.transform((editor) => {
-      editor.update(AgentV2.ID.make("title"), (agent) => {
-        agent.mode = "primary"
-        agent.hidden = true
-        agent.system = "You are a title generator."
-      })
-    })
+    resolvedModels = []
+    yield* enableTitleAgent()
     const sessionID = SessionV2.ID.make("ses_title_second_message")
     yield* insertSession(sessionID)
     yield* prompt(sessionID, "First message")
@@ -165,14 +353,8 @@ it.effect("does not generate once a second user message exists", () =>
 it.effect("does not generate for a child session", () =>
   Effect.gen(function* () {
     requests = []
-    const agentService = yield* AgentV2.Service
-    yield* agentService.transform((editor) => {
-      editor.update(AgentV2.ID.make("title"), (agent) => {
-        agent.mode = "primary"
-        agent.hidden = true
-        agent.system = "You are a title generator."
-      })
-    })
+    resolvedModels = []
+    yield* enableTitleAgent()
     const sessionID = SessionV2.ID.make("ses_title_child")
     const { db } = yield* Database.Service
     yield* db
@@ -211,6 +393,7 @@ it.effect("does not generate for a child session", () =>
 it.effect("does not generate when the title agent is removed", () =>
   Effect.gen(function* () {
     requests = []
+    resolvedModels = []
     const sessionID = SessionV2.ID.make("ses_title_no_agent")
     yield* insertSession(sessionID)
     yield* prompt(sessionID, "Help me debug the failing build")
