@@ -2363,11 +2363,13 @@ function Shell(props: ToolProps) {
   })
   const maxLines = 10
   const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6))
-  const input = createMemo(() => (command() ? `${isRunning() ? "" : "$ "}${command()}` : ""))
-  const content = createMemo(() => [input(), output()].filter(Boolean).join("\n\n"))
-  const collapsed = createMemo(() => collapseToolOutput(content(), maxLines, maxChars()))
+  const input = createMemo(() => {
+    const value = command()?.replace(/\s+/g, " ").trim()
+    return value ? `${isRunning() ? "" : "$ "}${value}` : ""
+  })
+  const collapsed = createMemo(() => collapseToolOutput(output(), maxLines, maxChars()))
   const limited = createMemo(() => {
-    if (expanded() || !collapsed().overflow) return content()
+    if (expanded() || !collapsed().overflow) return output()
     return collapsed().output
   })
   const expandable = createMemo(() => Boolean(shellID()) || collapsed().overflow)
@@ -2390,23 +2392,26 @@ function Shell(props: ToolProps) {
             )
           }
         >
-          <Show
-            when={isRunning()}
-            fallback={
-              <text>
-                <span style={{ fg: theme.text }}>{limited().slice(0, input().length)}</span>
-                <span style={{ fg: theme.textMuted }}>{limited().slice(input().length)}</span>
-              </text>
-            }
-          >
-            <Spinner color={color()}>
-              <span style={{ fg: theme.text }}>{limited().slice(0, input().length)}</span>
-              <span style={{ fg: theme.textMuted }}>{limited().slice(input().length)}</span>
-            </Spinner>
-          </Show>
+          <box flexDirection="row" minWidth={0} paddingRight={1}>
+            <Show when={isRunning()}>
+              <box flexDirection="row" flexShrink={0}>
+                <Spinner color={color()} />
+                <text>{"\u00a0"}</text>
+              </box>
+            </Show>
+            <text flexShrink={1} wrapMode="none" truncate fg={theme.text}>
+              {input()}
+            </text>
+            <Show when={shellID()}>
+              <box flexDirection="row" flexShrink={0}>
+                <text>{"\u00a0"}</text>
+                <StatusBadge>Background</StatusBadge>
+              </box>
+            </Show>
+          </box>
         </Show>
-        <Show when={shellID()}>
-          <StatusBadge>Background</StatusBadge>
+        <Show when={limited()}>
+          <text fg={theme.textMuted}>{limited()}</text>
         </Show>
       </box>
     </BlockTool>
