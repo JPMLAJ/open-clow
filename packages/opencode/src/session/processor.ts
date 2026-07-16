@@ -23,6 +23,7 @@ import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { SessionDiagram } from "./diagram"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 
@@ -523,6 +524,27 @@ const layer = Layer.effect(
               { text: ctx.currentText.text },
             )).text
             {
+              const mermaidBlocks = SessionDiagram.extractMermaidBlocks(ctx.currentText.text)
+              if (mermaidBlocks.length > 0) {
+                ctx.currentText.text = SessionDiagram.textWithoutMermaid(ctx.currentText.text) ||
+                  `[Mermaid diagram generated]`
+                yield* Effect.forEach(mermaidBlocks, (block) =>
+                  Effect.all([
+                    events.publish(SessionDiagram.DiagramRendered, {
+                      sessionID: ctx.sessionID,
+                      source: block.source,
+                    }).pipe(Effect.ignore),
+                    Effect.serviceOption(SessionDiagram.Service).pipe(
+                      Effect.flatMap((option) => {
+                        if (option._tag === "None") return Effect.void
+                        return option.value.render(block.source).pipe(Effect.ignore)
+                      }),
+                    ),
+                  ]).pipe(Effect.ignore),
+                )
+              }
+            }
+            {
               const end = Date.now()
               ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
             }
@@ -709,6 +731,7 @@ export const node = LayerNode.make({
     Plugin.node,
     SessionSummary.node,
     SessionStatus.node,
+    SessionDiagram.node,
     Image.node,
     EventV2Bridge.node,
     Database.node,

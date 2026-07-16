@@ -27,6 +27,9 @@ import * as Stream from "effect/Stream"
 import { Command } from "../command"
 import { pathToFileURL, fileURLToPath } from "url"
 import { Config } from "@/config/config"
+import { ContextAnalyzer } from "@/context/analyzer"
+import { Orchestrator } from "@/orchestrator"
+import { AutoFix, type LintResult } from "@/auto-fix"
 import { ConfigMarkdown } from "@/config/markdown"
 import { SessionSummary } from "./summary"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -48,6 +51,7 @@ import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { TuiEvent } from "@/server/tui-event"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -140,6 +144,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const orchestrator = yield* Orchestrator.Service
     const { db } = database
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
@@ -149,8 +154,11 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
+    const autoContextApplied = new Set<SessionID>()
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      autoContextApplied.delete(sessionID)
       yield* state.cancel(sessionID)
     })
 
@@ -1078,7 +1086,7 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
+    const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         let structured: unknown
@@ -1254,11 +1262,33 @@ const layer = Layer.effect(
 
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
-            const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
+            const [skills, env, instructions, mcpInstructions, autoCtx, modelMsgs] = yield* Effect.all([
               sys.skills(agent),
               sys.environment(model),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
+              step === 1
+                ? Effect.gen(function* () {
+                    const info = yield* config.get()
+                    const cc = info.context
+                    if (!cc?.autoAdd) return [] as string[]
+                    if (autoContextApplied.has(sessionID)) return [] as string[]
+                    autoContextApplied.add(sessionID)
+                    const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+                    const query = lastUserMsg?.parts.filter((p) => p.type === "text").map((p) => (p as any).text ?? "").join(" ") ?? ""
+                    const suggestions = yield* Effect.promise(() =>
+                      ContextAnalyzer.analyzeContext(query, ctx.worktree, cc.maxFiles ?? 10, undefined, cc.includeTests ?? true),
+                    )
+                    if (suggestions.length === 0) return [] as string[]
+                    const lines = suggestions.map((s) => `  - ${s.filePath} (${s.reason})`)
+                    yield* events.publish(TuiEvent.ToastShow, {
+                      message: `[auto] added ${suggestions.length} files: ${suggestions.map((s) => s.filePath).join(", ")}`,
+                      variant: "info",
+                      duration: 5000,
+                    }).pipe(Effect.ignore)
+                    return [`[Auto context] Added ${suggestions.length} relevant file(s) based on your query:\n${lines.join("\n")}`]
+                  })
+                : (Effect.succeed([]) as Effect.Effect<string[]>),
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
             const system = [
@@ -1266,6 +1296,7 @@ const layer = Layer.effect(
               ...instructions,
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(skills ? [skills] : []),
+              ...autoCtx,
             ]
             const format = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
@@ -1335,10 +1366,30 @@ const layer = Layer.effect(
           continue
         }
 
+        yield* Effect.gen(function* () {
+          const info = yield* config.get()
+          if (!info.autoFix?.enabled) return
+
+          const autoFix = yield* AutoFix.Service
+          const results = yield* autoFix.run([]).pipe(Effect.catchCause(() => Effect.succeed([] as LintResult[])))
+
+          if (results.length === 0) return
+
+          const errors = results.filter((r) => r.errorCount > 0)
+          if (errors.length === 0) return
+
+          const summary = errors.map((r) => `${r.tool}: ${r.errorCount} error(s)`).join(", ")
+          yield* events.publish(TuiEvent.ToastShow, {
+            message: `[auto-fix] ${summary}`,
+            variant: "warning",
+            duration: 5000,
+          }).pipe(Effect.ignore)
+        }).pipe(Effect.catchDefect((defect: unknown) => Effect.logError("auto-fix post-turn defect", { defect })))
+
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
         return yield* lastAssistant(sessionID)
       },
-    )
+    ) as (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts>
 
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
@@ -1392,6 +1443,52 @@ const layer = Layer.effect(
 
       if (placeholders.length === 0 && !usesArgumentsPlaceholder && input.arguments.trim()) {
         template = template + "\n\n" + input.arguments
+      }
+
+      if (input.command === "team") {
+        const args = input.arguments.trim()
+        const modeMatch = args.match(/\b(parallel|pipeline|supervisor)\b/i)
+        let agents: string[] = []
+        let mode: "parallel" | "pipeline" | "supervisor" | undefined
+        let promptText = args
+
+        if (modeMatch) {
+          mode = modeMatch[1].toLowerCase() as "parallel" | "pipeline" | "supervisor"
+          const beforeMode = args.slice(0, modeMatch.index).trim()
+          const afterMode = args.slice(modeMatch.index! + modeMatch[0].length).trim()
+
+          if (beforeMode.includes(",")) {
+            agents = beforeMode.split(",").map((s) => s.trim()).filter(Boolean)
+            promptText = afterMode || args
+          } else {
+            const words = beforeMode.split(/\s+/).filter(Boolean)
+            if (words.length > 0) {
+              agents = words
+              promptText = afterMode || args
+            }
+          }
+        } else {
+          if (args.includes(",")) {
+            const parts = args.split(",")
+            agents = parts.map((s) => s.trim()).filter(Boolean)
+            promptText = ""
+          } else {
+            const words = args.split(/\s+/).filter(Boolean)
+            if (words.length >= 1) {
+              agents = [words[0]]
+              promptText = words.slice(1).join(" ")
+            }
+          }
+        }
+
+        if (agents.length > 0) {
+          const teamPrompt = yield* orchestrator.createTeamPrompt({
+            agents,
+            mode: mode as any,
+            prompt: promptText || "Execute the following task as a team. Coordinate, delegate work, and synthesize results.",
+          }).pipe(Effect.catch(() => Effect.succeed(template)))
+          template = teamPrompt
+        }
       }
 
       const shellMatches = ConfigMarkdown.shell(template)
@@ -1625,6 +1722,8 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    Orchestrator.node,
+    AutoFix.node,
   ],
 })
 

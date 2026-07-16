@@ -307,6 +307,27 @@ export interface Hooks {
     output: { context: string[]; prompt?: string },
   ) => Promise<void>
   /**
+   * Called after each LLM turn completes with the assistant message
+   */
+  "experimental.turn.complete"?: (
+    input: { sessionID: string; messageID: string },
+    output: { errorSummary: string },
+  ) => Promise<void>
+  /**
+   * Called when a multi-agent team agent completes its work
+   */
+  "agent.complete"?: (
+    input: {
+      sessionID: string
+      agentName: string
+      mode: string
+    },
+    output: {
+      output: string
+      error?: string
+    },
+  ) => Promise<void>
+  /**
    * Called after compaction succeeds and before a synthetic user
    * auto-continue message is added.
    *

@@ -6,16 +6,23 @@ import { ConfigExperimental } from "../../config/experimental"
 import { ConfigReference } from "../../config/reference"
 import { ConfigAgentV1 } from "./agent"
 import { ConfigAttachmentV1 } from "./attachment"
+import { ConfigAutoFixV1 } from "./auto-fix"
+import { ConfigContextV1 } from "./context"
 import { ConfigCommandV1 } from "./command"
+import { ConfigDiagramsV1 } from "./diagrams"
+import { ConfigDirectorV1 } from "./director"
 import { ConfigFormatterV1 } from "./formatter"
+import { ConfigGitV1 } from "./git"
 import { ConfigLayoutV1 } from "./layout"
 import { ConfigLSPV1 } from "./lsp"
 import { ConfigMCPV1 } from "./mcp"
+import { ConfigMultiAgentV1 } from "./multi-agent"
 import { ConfigPermissionV1 } from "./permission"
 import { ConfigPluginV1 } from "./plugin"
 import { ConfigProviderV1 } from "./provider"
 import { ConfigServerV1 } from "./server"
 import { ConfigSkillsV1 } from "./skills"
+import { ConfigTestingV1 } from "./testing"
 
 export type Layout = ConfigLayoutV1.Layout
 
@@ -42,6 +49,9 @@ export const Info = Schema.Struct({
     description: "Command configuration, see https://opencode.ai/docs/commands",
   }),
   skills: Schema.optional(ConfigSkillsV1.Info).annotate({ description: "Additional skill folder paths" }),
+  testing: Schema.optional(ConfigTestingV1.Info).annotate({
+    description: "Test generation and execution configuration",
+  }),
   references: Schema.optional(ConfigReference.Info).annotate({
     description: "Named git or local directory references",
   }),
@@ -89,7 +99,11 @@ export const Info = Schema.Struct({
   }),
   mode: Schema.optional(
     Schema.StructWithRest(
-      Schema.Struct({ build: Schema.optional(ConfigAgentV1.Info), plan: Schema.optional(ConfigAgentV1.Info) }),
+      Schema.Struct({
+        build: Schema.optional(ConfigAgentV1.Info),
+        plan: Schema.optional(ConfigAgentV1.Info),
+        director: Schema.optional(ConfigAgentV1.Info),
+      }),
       [Schema.Record(Schema.String, ConfigAgentV1.Info)],
     ),
   ).annotate({ description: "@deprecated Use `agent` field instead." }),
@@ -98,6 +112,7 @@ export const Info = Schema.Struct({
       Schema.Struct({
         plan: Schema.optional(ConfigAgentV1.Info),
         build: Schema.optional(ConfigAgentV1.Info),
+        director: Schema.optional(ConfigAgentV1.Info),
         general: Schema.optional(ConfigAgentV1.Info),
         explore: Schema.optional(ConfigAgentV1.Info),
         title: Schema.optional(ConfigAgentV1.Info),
@@ -129,6 +144,18 @@ export const Info = Schema.Struct({
   tools: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
   attachment: Schema.optional(ConfigAttachmentV1.Info).annotate({
     description: "Attachment processing configuration, including image size limits and resizing behavior",
+  }),
+  context: Schema.optional(ConfigContextV1.Info).annotate({
+    description: "Context configuration controlling automatic file inclusion behavior",
+  }),
+  autoFix: Schema.optional(ConfigAutoFixV1.Info).annotate({
+    description: "Auto-fix lint and compilation errors after each session turn",
+  }),
+  multiAgent: Schema.optional(ConfigMultiAgentV1.Info).annotate({
+    description: "Multi-agent orchestration configuration for team commands",
+  }),
+  git: Schema.optional(ConfigGitV1.Info).annotate({
+    description: "Git commit message generation configuration",
   }),
   enterprise: Schema.optional(
     Schema.Struct({ url: Schema.optional(Schema.String).annotate({ description: "Enterprise URL" }) }),
@@ -166,6 +193,12 @@ export const Info = Schema.Struct({
       }),
     }),
   ),
+  diagrams: Schema.optional(ConfigDiagramsV1.Info).annotate({
+    description: "Mermaid diagram rendering configuration",
+  }),
+  director: Schema.optional(ConfigDirectorV1.Info).annotate({
+    description: "Director agent mode configuration for multi-agent management",
+  }),
   experimental: Schema.optional(
     Schema.Struct({
       disable_paste_summary: Schema.optional(Schema.Boolean),
