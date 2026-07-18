@@ -5,6 +5,10 @@ import { createStore } from "solid-js/store"
 import { errorMessage } from "../util/error"
 import { createSimpleContext } from "./helper"
 import { useLog } from "./log"
+import { interestEqual, subscribeInput, type EventInterest } from "./event-interest"
+
+export type { EventInterest } from "./event-interest"
+export { interestEqual, subscribeInput } from "./event-interest"
 
 export type ClientConnectionStatus = "connected" | "connecting" | "reconnecting"
 export type ClientConnectionEvent = {
@@ -28,11 +32,12 @@ const connectionHistoryLimit = 50
 
 export const { use: useClient, provider: ClientProvider } = createSimpleContext({
   name: "Client",
-  init: (props: { api: OpenCodeClient; service?: ManagedService }) => {
+  init: (props: { api: OpenCodeClient; service?: ManagedService; interest?: EventInterest }) => {
     const log = useLog({ component: "client" })
     const abort = new AbortController()
     const history: ClientConnectionEvent[] = []
     let api = props.api
+    let interest = props.interest
     const events = createGlobalEmitter<ClientEventMap>()
     const [connection, setConnection] = createStore<{
       status: ClientConnectionStatus
@@ -64,7 +69,9 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
           const error = await (async () => {
             record(attempt === 0 ? "connecting" : "reconnecting", attempt)
             log.info("event stream connecting", { attempt })
-            const iterator = api.event.subscribe({ signal: request.signal })[Symbol.asyncIterator]()
+            const iterator = api.event
+              .subscribe(subscribeInput(interest), { signal: request.signal })
+              [Symbol.asyncIterator]()
             const first = await iterator.next()
             if (abort.signal.aborted || controller.signal.aborted) return undefined
             if (first.done)
@@ -145,6 +152,11 @@ export const { use: useClient, provider: ClientProvider } = createSimpleContext(
       event: {
         on: events.on,
         listen: events.listen,
+        scope(next: EventInterest) {
+          if (interestEqual(interest, next)) return
+          interest = next
+          start()
+        },
       },
       connection: {
         status() {

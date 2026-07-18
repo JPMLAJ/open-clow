@@ -4551,6 +4551,17 @@ export type SkillListOutput = {
   data: Array<SkillInfo>
 }
 
+export type EventSubscribeInput = {
+  readonly location?: {
+    readonly location?: { readonly directory: string; readonly workspace?: string | undefined } | undefined
+    readonly session?: string | ReadonlyArray<string> | ReadonlyArray<string> | undefined
+  }["location"]
+  readonly session?: {
+    readonly location?: { readonly directory: string; readonly workspace?: string | undefined } | undefined
+    readonly session?: string | ReadonlyArray<string> | ReadonlyArray<string> | undefined
+  }["session"]
+}
+
 export type EventSubscribeOutput = V2Event
 
 export type PtyListInput = {
