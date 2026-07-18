@@ -106,6 +106,10 @@ export class InvalidProviderOutputReason extends Schema.Class<InvalidProviderOut
   message: Schema.String,
   route: Schema.optional(Schema.String),
   raw: Schema.optional(Schema.String),
+  source: Schema.optional(Schema.Literal("tool-input")),
+  toolCallID: Schema.optional(Schema.String),
+  toolName: Schema.optional(Schema.String),
+  providerExecuted: Schema.optional(Schema.Boolean),
   providerMetadata: Schema.optional(ProviderMetadata),
 }) {}
 
