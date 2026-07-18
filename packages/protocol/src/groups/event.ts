@@ -4,6 +4,20 @@ import { Location } from "@opencode-ai/schema/location"
 import type { Definition } from "@opencode-ai/schema/event"
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
+import { locationQueryOpenApi } from "./location.js"
+
+export const sessionIDOf = Event.sessionIDOf
+
+export const EventSubscribeQuery = Schema.Struct({
+  location: Schema.optional(
+    Schema.Struct({
+      /** Required when `location` is present; workspace alone is not a valid scope. */
+      directory: Schema.String,
+      workspace: Schema.optional(Schema.String),
+    }),
+  ),
+  session: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
+}).annotate({ identifier: "EventSubscribeQuery" })
 
 const fields = {
   id: Event.ID,
@@ -32,15 +46,18 @@ const make = <const Definitions extends ReadonlyArray<Definition>>(definitions: 
     group: HttpApiGroup.make("server.event")
       .add(
         HttpApiEndpoint.get("event.subscribe", "/api/event", {
+          query: EventSubscribeQuery,
           success: HttpApiSchema.StreamSse({ data: EventSchema }),
-        }).annotateMerge(
-          OpenApi.annotations({
-            identifier: "v2.event.subscribe",
-            summary: "Subscribe to events",
-            description:
-              "Subscribe to native event payloads for the server. Volatile by contract: a slow consumer overflows and fails the stream, and events during disconnection are missed.",
-          }),
-        ),
+        })
+          .annotateMerge(locationQueryOpenApi)
+          .annotateMerge(
+            OpenApi.annotations({
+              identifier: "v2.event.subscribe",
+              summary: "Subscribe to events",
+              description:
+                "Subscribe to native event payloads for the server. Omit query params for the global public feed. Pass location to narrow by directory/workspace, and optional repeated session IDs to further narrow session-scoped events. Volatile by contract: a slow consumer overflows and fails the stream, and events during disconnection are missed.",
+            }),
+          ),
       )
       .annotateMerge(OpenApi.annotations({ title: "event", description: "Experimental event stream routes." })),
   }

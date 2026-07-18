@@ -1,6 +1,6 @@
 export * as Event from "./event.js"
 
-import { Schema, SchemaTransformation } from "effect"
+import { Option, Schema, SchemaTransformation } from "effect"
 import { optional } from "./schema.js"
 import { ascending } from "./identifier.js"
 import { Location } from "./location.js"
@@ -195,4 +195,16 @@ function readonlyMap<Key, Value>(map: Map<Key, Value>): ReadonlyMap<Key, Value> 
     [Symbol.iterator]: () => map[Symbol.iterator](),
   })
   return result
+}
+
+const SessionData = Schema.Struct({ sessionID: Schema.String })
+const decodeSessionData = Schema.decodeUnknownOption(SessionData)
+
+/** Session identity from a durable aggregate or an ephemeral `data.sessionID` field. */
+export function sessionIDOf(event: {
+  readonly durable?: { readonly aggregateID: string }
+  readonly data?: unknown
+}): string | undefined {
+  if (event.durable?.aggregateID) return event.durable.aggregateID
+  return Option.getOrUndefined(decodeSessionData(event.data))?.sessionID
 }
