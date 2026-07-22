@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { LLMEvent } from "@opencode-ai/ai"
 import { Money } from "@opencode-ai/schema/money"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -12,12 +12,14 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { RelativePath } from "@opencode-ai/core/schema"
 import { Snapshot } from "@opencode-ai/core/snapshot"
 import { createLLMEventPublisher } from "@opencode-ai/core/session/runner/publish-llm-event"
+import { ToolPayload } from "@opencode-ai/core/session/tool-payload"
 
 const sessionID = SessionV2.ID.make("ses_tool_event_test")
 const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
 
 const capture = (providerMetadataKey = "anthropic") => {
   const published: Array<{ readonly type: string; readonly data: unknown }> = []
+  const payloads = new Map<string, ToolPayload.Body>()
   const events: Pick<EventV2.Interface, "publish"> = {
     publish: (definition, data) =>
       Effect.sync(() => {
@@ -33,6 +35,7 @@ const capture = (providerMetadataKey = "anthropic") => {
   }
   return {
     published,
+    payloads,
     publisher: createLLMEventPublisher(events, {
       sessionID,
       agent: AgentV2.ID.make("build"),
@@ -41,6 +44,12 @@ const capture = (providerMetadataKey = "anthropic") => {
         providerID: ProviderV2.ID.opencode,
       },
       providerMetadataKey,
+      persistToolPayload: (body) =>
+        Effect.sync(() => {
+          const hash = ToolPayload.hash(body)
+          payloads.set(hash, body)
+          return hash
+        }),
     }),
   }
 }
@@ -65,31 +74,49 @@ const result = LLMEvent.toolResult({
   },
 })
 
-test("local tool success serializes media base64 once and reconstructs from structured content", async () => {
-  const { published, publisher } = capture()
+test("local tool success stores media in the payload blob and omits base64 from the event", async () => {
+  const { published, payloads, publisher } = capture()
   await Effect.runPromise(publisher.publish(call))
   await Effect.runPromise(publisher.publish(result))
 
-  const success = published.find((event) => event.type === "session.tool.success.1")
-  expect(success).toBeDefined()
-  const serialized = JSON.stringify(success)
-  expect(serialized.split(base64)).toHaveLength(2)
-  expect(success?.data).not.toHaveProperty("result")
+  const successType = "session.tool.success.1"
+  const success = Option.getOrThrowWith(
+    Option.fromUndefinedOr(published.find((event) => event.type === successType)),
+    () => new Error(`Expected ${successType}`),
+  )
+  const data = Schema.decodeUnknownSync(SessionEvent.Tool.Success.data)(success.data)
+  const payloadHash = Option.getOrThrowWith(
+    Option.fromUndefinedOr(data.payloadHash),
+    () => new Error("Expected payloadHash on thin success"),
+  )
+  expect(JSON.stringify(success).includes(base64)).toBe(false)
+  expect(success.data).not.toHaveProperty("result")
+  expect(data.content).toEqual([{ type: "text", text: "Image read successfully" }])
 
-  expect(success?.data).toMatchObject({
-    content: [
-      { type: "text", text: "Image read successfully" },
-      { type: "file", uri: `data:image/png;base64,${base64}`, mime: "image/png" },
-    ],
-  })
+  const body = payloads.get(payloadHash)
+  expect(body?.content).toEqual([
+    { type: "text", text: "Image read successfully" },
+    { type: "file", uri: `data:image/png;base64,${base64}`, mime: "image/png", name: "pixel.png" },
+  ])
+  expect(Buffer.byteLength(JSON.stringify(data), "utf-8")).toBeLessThanOrEqual(ToolPayload.MaxEventDataBytes)
 })
 
-test("provider-executed success retains its raw provider result", async () => {
-  const { published, publisher } = capture()
+test("provider-executed success keeps raw provider result in the payload blob only", async () => {
+  const { published, payloads, publisher } = capture()
   await Effect.runPromise(publisher.publish(LLMEvent.toolCall({ ...call, providerExecuted: true })))
   await Effect.runPromise(publisher.publish(LLMEvent.toolResult({ ...result, providerExecuted: true })))
-  const success = published.find((event) => event.type === "session.tool.success.1")
-  expect(success?.data).toHaveProperty("result")
+  const successType = "session.tool.success.1"
+  const success = Option.getOrThrowWith(
+    Option.fromUndefinedOr(published.find((event) => event.type === successType)),
+    () => new Error(`Expected ${successType}`),
+  )
+  expect(success.data).not.toHaveProperty("result")
+  const data = Schema.decodeUnknownSync(SessionEvent.Tool.Success.data)(success.data)
+  const payloadHash = Option.getOrThrowWith(
+    Option.fromUndefinedOr(data.payloadHash),
+    () => new Error("Expected payloadHash on thin success"),
+  )
+  expect(payloads.get(payloadHash)?.result).toBeDefined()
 })
 
 test("provider metadata is flattened using the route key", async () => {
@@ -181,6 +208,31 @@ test("binary failure emits no success event", async () => {
   expect(published.some((event) => event.type === "session.tool.failed.1")).toBe(true)
 })
 
+test("over-budget thin success fails settlement instead of publishing success", async () => {
+  const { published, publisher } = capture()
+  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(
+    publisher.publish(
+      LLMEvent.toolResult({
+        ...result,
+        providerMetadata: {
+          anthropic: { pad: "x".repeat(ToolPayload.MaxEventDataBytes) },
+        },
+      }),
+    ),
+  )
+  expect(published.some((event) => event.type === "session.tool.success.1")).toBe(false)
+  const failed = published.find((event) => event.type === "session.tool.failed.1")
+  expect(failed).toBeDefined()
+  expect(failed?.data).toMatchObject({
+    callID: call.id,
+    error: {
+      type: "unknown",
+      message: expect.stringContaining(String(ToolPayload.MaxEventDataBytes)),
+    },
+  })
+})
+
 test("success event data can carry a provider-executed result", () => {
   const decoded = Schema.decodeUnknownSync(SessionEvent.Tool.Success.data)({
     sessionID,
@@ -221,12 +273,14 @@ test("content-filter finish retains failure evidence until step closeout", async
   )
 
   expect(published.map((event) => event.type)).toEqual(["session.step.started.1"])
-  const settlement = publisher.stepSettlement()
+  const settlement = Option.getOrThrowWith(
+    Option.fromUndefinedOr(publisher.stepSettlement()),
+    () => new Error("Expected content-filter settlement"),
+  )
   expect(settlement).toMatchObject({
     finish: "content-filter",
     tokens: { input: 8, output: 2, reasoning: 1 },
   })
-  if (!settlement) throw new Error("Expected content-filter settlement")
   await Effect.runPromise(
     publisher.publishStepFailure({
       cost: Money.USD.make(1.25),

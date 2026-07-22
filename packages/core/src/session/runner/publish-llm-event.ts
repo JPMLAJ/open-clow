@@ -11,6 +11,7 @@ import { AgentV2 } from "../../agent"
 import { Snapshot } from "../../snapshot"
 import { RelativePath } from "../../schema"
 import { SessionUsage } from "../usage"
+import { ToolPayload } from "../tool-payload"
 
 type Input = {
   readonly sessionID: SessionSchema.ID
@@ -19,6 +20,8 @@ type Input = {
   readonly providerMetadataKey: string
   readonly snapshot?: Snapshot.ID
   readonly assistantMessageID?: SessionMessage.ID
+  /** Persist full tool settlement beside the durable log; required for thin tool events. */
+  readonly persistToolPayload: (body: ToolPayload.Body) => Effect.Effect<ToolPayload.Hash>
 }
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -417,19 +420,40 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
             error: result.error,
             result: event.result,
             executed,
-            resultState,
+            ...(resultState !== undefined ? { resultState } : {}),
           })
           return
         }
-        yield* events.publish(SessionEvent.Tool.Success, {
+        const body: ToolPayload.Body = {
+          structured: result.structured,
+          content: result.content,
+          ...(executed ? { result: event.result } : {}),
+        }
+        const payloadHash = yield* input.persistToolPayload(body)
+        const thin = ToolPayload.preview(body)
+        const data = {
           sessionID: input.sessionID,
           assistantMessageID: tool.assistantMessageID,
           callID: event.id,
-          ...result,
-          ...(executed ? { result: event.result } : {}),
+          structured: thin.structured,
+          content: thin.content,
           executed,
-          resultState,
-        })
+          payloadHash,
+          ...(resultState !== undefined ? { resultState } : {}),
+        }
+        yield* ToolPayload.assertEventDataBudget(data).pipe(
+          Effect.andThen(events.publish(SessionEvent.Tool.Success, data)),
+          Effect.catchTag("ToolPayload.OverBudgetError", (error) =>
+            events.publish(SessionEvent.Tool.Failed, {
+              sessionID: input.sessionID,
+              assistantMessageID: tool.assistantMessageID,
+              callID: event.id,
+              error: { type: "unknown", message: error.message },
+              executed,
+              ...(resultState !== undefined ? { resultState } : {}),
+            }),
+          ),
+        )
         return
       }
       case "tool-error": {
@@ -439,6 +463,7 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
           return yield* Effect.die(new Error(`Tool error name changed for ${event.id}: ${tool.name} -> ${event.name}`))
         if (tool.settled) return yield* Effect.die(new Error(`Duplicate tool error: ${event.id}`))
         tool.settled = true
+        const resultState = providerState(event.providerMetadata)
         yield* events.publish(SessionEvent.Tool.Failed, {
           sessionID: input.sessionID,
           assistantMessageID: tool.assistantMessageID,
@@ -448,7 +473,7 @@ export const createLLMEventPublisher = (events: Pick<EventV2.Interface, "publish
               ? { type: "tool.unknown", message: event.message }
               : { type: "tool.execution", message: event.message },
           executed: tool.providerExecuted,
-          resultState: providerState(event.providerMetadata),
+          ...(resultState !== undefined ? { resultState } : {}),
         })
         return
       }
