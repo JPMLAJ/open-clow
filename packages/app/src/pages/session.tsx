@@ -2370,13 +2370,17 @@ export default function Page() {
                     diffVersion={vcsQuery.dataUpdatedAt}
                     loadDiff={loadReviewDiff}
                     expandUnchanged={reviewV2State.expandMode() === "expand"}
-                    reviewSidebarToggle={(disabled) => (
-                      <SessionReviewV2SidebarToggle
-                        opened={reviewV2State.sidebarOpened()}
-                        disabled={disabled}
-                        onToggle={reviewV2State.toggleSidebar}
-                      />
-                    )}
+                    reviewSidebarToggle={
+                      settings.general.showReviewPanelButton()
+                        ? (disabled) => (
+                            <SessionReviewV2SidebarToggle
+                              opened={reviewV2State.sidebarOpened()}
+                              disabled={disabled}
+                              onToggle={reviewV2State.toggleSidebar}
+                            />
+                          )
+                        : undefined
+                    }
                     fileBrowserState={reviewV2State}
                     activeDiff={activeReviewFile()}
                     focusReviewDiff={focusReviewDiff}

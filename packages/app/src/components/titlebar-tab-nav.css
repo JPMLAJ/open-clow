@@ -92,9 +92,59 @@
     display: none;
   }
 
+  [data-slot="tab-worktree"] {
+    display: none;
+  }
+
   [data-slot="tab-close"] {
     right: auto;
     left: 50%;
     transform: translateX(-50%);
   }
+
+  /* In the collapsed icon strip, keep the session avatar visible on the active
+     tab and only reveal the close button on hover, so tabs stay identifiable. */
+  [data-titlebar-tab][data-active="true"]:not(:hover) [data-slot="tab-close"] {
+    opacity: 0;
+  }
+}
+
+/* Vertical tab rail: give stacked tabs a little more height so the grip,
+   title, and worktree badge aren't vertically clipped inside the row. */
+[data-slot="titlebar-tabs"][data-orientation="vertical"] [data-titlebar-tab] {
+  height: 2rem;
+}
+
+/* The tight leading-4 (16px) line box clips descenders (p, g, y) once the tab
+   clips overflow. Relax the line-height for vertical-rail titles so glyphs fit. */
+[data-slot="titlebar-tabs"][data-orientation="vertical"] [data-titlebar-tab-title] {
+  line-height: 1.25rem;
+}
+
+/* Right-side vertical rail: mirror each tab so the session avatar hugs the
+   right edge and the close button sits on the left. */
+[data-slot="titlebar-tabs"][data-side="right"] [data-slot="tab-link"] {
+  flex-direction: row-reverse;
+  transition: padding-left 120ms ease;
+}
+
+[data-slot="titlebar-tabs"][data-side="right"] [data-slot="tab-close"] {
+  right: auto;
+  left: 4px;
+}
+
+/* Reserve room on the left for the mirrored close button so it doesn't cover
+   the title. Only when expanded (title visible) and while the close is shown
+   (hover / active), matching the left-side reveal behavior. */
+@container (min-width: 65px) {
+  [data-slot="titlebar-tabs"][data-side="right"] [data-titlebar-tab]:hover [data-slot="tab-link"],
+  [data-slot="titlebar-tabs"][data-side="right"] [data-titlebar-tab][data-active="true"] [data-slot="tab-link"] {
+    padding-left: 22px;
+  }
+}
+
+[data-slot="titlebar-tabs"][data-side="right"] [data-titlebar-tab] [data-slot="tab-close"]::before {
+  right: auto;
+  left: 0;
+  background: linear-gradient(to left, transparent, var(--tab-bg));
 }
