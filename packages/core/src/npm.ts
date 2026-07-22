@@ -2,8 +2,8 @@ export * as Npm from "./npm"
 
 import path from "path"
 import npa from "npm-package-arg"
+import type { InstallEvent } from "@jdxcode/aube-node"
 import { Effect, Schema, Context, Layer, Option, FileSystem } from "effect"
-import { NodeFileSystem } from "@effect/platform-node"
 import { FSUtil } from "./fs-util"
 import { Global } from "./global"
 import { EffectFlock } from "./util/effect-flock"
@@ -11,7 +11,6 @@ import { makeGlobalNode } from "./effect/app-node"
 import { filesystem } from "./effect/app-node-platform"
 import { LayerNode } from "./effect/layer-node"
 import { makeRuntime } from "./effect/runtime"
-import { NpmConfig } from "./npm-config"
 
 export class InstallFailedError extends Schema.TaggedErrorClass<InstallFailedError>()("NpmInstallFailedError", {
   add: Schema.Array(Schema.String).pipe(Schema.optional),
@@ -24,8 +23,17 @@ export interface EntryPoint {
   readonly entrypoint?: string
 }
 
+export type { InstallEvent }
+
+export interface EventOptions {
+  readonly onEvent?: (event: InstallEvent) => void
+}
+
 export interface Interface {
-  readonly add: (pkg: string) => Effect.Effect<EntryPoint, InstallFailedError | EffectFlock.LockError>
+  readonly add: (
+    pkg: string,
+    options?: EventOptions,
+  ) => Effect.Effect<EntryPoint, InstallFailedError | EffectFlock.LockError>
   readonly install: (
     dir: string,
     input?: {
@@ -33,9 +41,9 @@ export interface Interface {
         name: string
         version?: string
       }[]
-    },
+    } & EventOptions,
   ) => Effect.Effect<void, EffectFlock.LockError | InstallFailedError>
-  readonly which: (pkg: string, bin?: string) => Effect.Effect<string | undefined>
+  readonly which: (pkg: string, bin?: string, options?: EventOptions) => Effect.Effect<string | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Npm") {}
@@ -60,13 +68,34 @@ const resolveEntryPoint = (name: string, dir: string): EntryPoint => {
   }
 }
 
-interface ArboristNode {
-  name: string
-  path: string
-}
+// aube's canonical lockfile plus package-lock.json left behind by the previous
+// arborist-based installer.
+const lockfiles = ["aube-lock.yaml", "package-lock.json"]
 
-interface ArboristTree {
-  edgesOut: Map<string, { to?: ArboristNode }>
+// Runtime installs get the supply-chain policy opencode's own dependencies get
+// from bunfig's minimumReleaseAge: 3 days (bunfig counts seconds, aube counts
+// minutes). Range and dist-tag specs resolve to the newest version at least 3
+// days old; an explicitly pinned exact version is still honored via aube's
+// non-strict fallback. Embedder defaults sit below environment variables,
+// project files, and user configuration, so operators can override per
+// project. configure() is process-global first-write-wins and must precede the
+// first install, so it rides the addon's lazy import edge.
+let aubeNode: Promise<typeof import("@jdxcode/aube-node")> | undefined
+const loadAubeNode = () =>
+  (aubeNode ??= import("@jdxcode/aube-node").then((mod) => {
+    mod.configure({ defaults: { minimumReleaseAge: "4320" } })
+    return mod
+  }))
+
+const parseAddSpec = (spec: string): { name: string; version?: string; exact: boolean } => {
+  try {
+    const hit = npa(spec)
+    if (hit.name)
+      return { name: hit.name, version: hit.rawSpec ? hit.rawSpec : undefined, exact: hit.type === "version" }
+  } catch {}
+  // Specs without a name portion (git urls, tarballs) pass through whole; the
+  // addon hands a version-less name to aube as a raw specifier.
+  return { name: spec, exact: false }
 }
 
 const layer = Layer.effect(
@@ -77,42 +106,51 @@ const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem
     const flock = yield* EffectFlock.Service
     const directory = (pkg: string) => path.join(global.cache, "packages", sanitize(pkg))
-    const reify = (input: { dir: string; add?: string[] }) =>
+    const reify = (input: { dir: string; add?: string[]; onEvent?: (event: InstallEvent) => void }) =>
       Effect.gen(function* () {
         yield* flock.acquire(`npm-install:${input.dir}`)
-        const { Arborist } = yield* Effect.promise(() => import("@npmcli/arborist"))
-        const add = input.add ?? []
-        const npmOptions = yield* NpmConfig.load(input.dir)
-        const arborist = new Arborist({
-          ...npmOptions,
-          path: input.dir,
-          binLinks: true,
-          progress: false,
-          savePrefix: "",
-          ignoreScripts: true,
-        })
-        return yield* Effect.tryPromise({
-          try: () =>
-            arborist.reify({
-              ...npmOptions,
-              add,
-              save: true,
-              saveType: "prod",
-            }),
-          catch: (cause) =>
-            new InstallFailedError({
-              cause,
-              add,
-              dir: input.dir,
-            }),
-        }) as Effect.Effect<ArboristTree, InstallFailedError>
+        const { install } = yield* Effect.promise(loadAubeNode)
+        const parsed = (input.add ?? []).map(parseAddSpec)
+        const add = parsed.map(({ name, version }) => ({ name, version }))
+        // Fresh resolutions already get aube's live OSV MAL-* gate;
+        // osvTransitiveCheck extends it to lockfile-reuse repair installs,
+        // which otherwise run no advisory check. The verified no-op path
+        // returns before OSV routing, so the per-launch cost is unchanged.
+        const attempt = (offline: boolean) =>
+          Effect.tryPromise({
+            try: (signal) =>
+              install(input.dir, { add, offline, signal, onEvent: input.onEvent, osvTransitiveCheck: true }),
+            catch: (cause) =>
+              new InstallFailedError({
+                cause,
+                add: input.add ?? [],
+                dir: input.dir,
+              }),
+          })
+        // A clean project or exact-version add resolves from the local store
+        // with no registry traffic; tags and ranges go online so `latest`
+        // cannot come from a stale cached packument.
+        if (parsed.every((item) => item.exact)) {
+          return yield* attempt(true).pipe(Effect.catch(() => attempt(false)))
+        }
+        return yield* attempt(false)
       }).pipe(
         Effect.withSpan("Npm.reify", {
           attributes: input,
         }),
       )
 
-    const add = Effect.fn("Npm.add")(function* (pkg: string) {
+    // Cache dirs hold a single package, so the manifest aube wrote names the
+    // installed package even when the requested spec had no name portion.
+    const installedName = (dir: string, requested: string) =>
+      Effect.gen(function* () {
+        if (yield* afs.existsSafe(path.join(dir, "node_modules", requested))) return requested
+        const pkg = yield* afs.readJson(path.join(dir, "package.json")).pipe(Effect.orElseSucceed(() => ({})))
+        const deps = (pkg as { dependencies?: Record<string, string> }).dependencies ?? {}
+        return Object.keys(deps)[0] ?? requested
+      })
+
+    const add = Effect.fn("Npm.add")(function* (pkg: string, options?: EventOptions) {
       const dir = directory(pkg)
       const name = (() => {
         try {
@@ -126,14 +164,15 @@ const layer = Layer.effect(
         return resolveEntryPoint(name, path.join(dir, "node_modules", name))
       }
 
-      const tree = yield* reify({ dir, add: [pkg] })
-      const first = tree.edgesOut.values().next().value?.to
-      if (!first) {
-        const result = resolveEntryPoint(name, path.join(dir, "node_modules", name))
-        if (result.entrypoint) return result
-        return yield* new InstallFailedError({ add: [pkg], dir })
+      yield* reify({ dir, add: [pkg], onEvent: options?.onEvent })
+      const installed = yield* installedName(dir, name)
+      const target = path.join(dir, "node_modules", installed)
+      if (yield* afs.existsSafe(target)) {
+        return resolveEntryPoint(installed, target)
       }
-      return resolveEntryPoint(first.name, first.path)
+      const result = resolveEntryPoint(installed, target)
+      if (result.entrypoint) return result
+      return yield* new InstallFailedError({ add: [pkg], dir })
     }, Effect.scoped)
 
     const install: Interface["install"] = Effect.fn("Npm.install")(function* (dir, input) {
@@ -144,52 +183,10 @@ const layer = Layer.effect(
       if (!canWrite) return
 
       const add = input?.add.map((pkg) => [pkg.name, pkg.version].filter(Boolean).join("@")) ?? []
-      if (
-        yield* Effect.gen(function* () {
-          const nodeModulesExists = yield* afs.existsSafe(path.join(dir, "node_modules"))
-          if (!nodeModulesExists) {
-            yield* reify({ add, dir })
-            return true
-          }
-          return false
-        }).pipe(Effect.withSpan("Npm.checkNodeModules"))
-      )
-        return
-
-      yield* Effect.gen(function* () {
-        const pkg = yield* afs.readJson(path.join(dir, "package.json")).pipe(Effect.orElseSucceed(() => ({})))
-        const lock = yield* afs.readJson(path.join(dir, "package-lock.json")).pipe(Effect.orElseSucceed(() => ({})))
-
-        const pkgAny = pkg as any
-        const lockAny = lock as any
-        const declared = new Set([
-          ...Object.keys(pkgAny?.dependencies || {}),
-          ...Object.keys(pkgAny?.devDependencies || {}),
-          ...Object.keys(pkgAny?.peerDependencies || {}),
-          ...Object.keys(pkgAny?.optionalDependencies || {}),
-          ...(input?.add || []).map((pkg) => pkg.name),
-        ])
-
-        const root = lockAny?.packages?.[""] || {}
-        const locked = new Set([
-          ...Object.keys(root?.dependencies || {}),
-          ...Object.keys(root?.devDependencies || {}),
-          ...Object.keys(root?.peerDependencies || {}),
-          ...Object.keys(root?.optionalDependencies || {}),
-        ])
-
-        for (const name of declared) {
-          if (!locked.has(name)) {
-            yield* reify({ dir, add })
-            return
-          }
-        }
-      }).pipe(Effect.withSpan("Npm.checkDirty"))
-
-      return
+      yield* reify({ dir, add, onEvent: input?.onEvent })
     }, Effect.scoped)
 
-    const which = Effect.fn("Npm.which")(function* (pkg: string, bin?: string) {
+    const which = Effect.fn("Npm.which")(function* (pkg: string, bin?: string, options?: EventOptions) {
       const dir = directory(pkg)
       const binDir = path.join(dir, "node_modules", ".bin")
 
@@ -226,9 +223,11 @@ const layer = Layer.effect(
             return Option.some(path.join(binDir, bin.value))
           }
 
-          yield* fs.remove(path.join(dir, "package-lock.json")).pipe(Effect.orElseSucceed(() => {}))
+          yield* Effect.forEach(lockfiles, (file) =>
+            fs.remove(path.join(dir, file)).pipe(Effect.orElseSucceed(() => {})),
+          )
 
-          yield* add(pkg)
+          yield* add(pkg, options)
 
           const resolved = yield* pick()
           if (Option.isNone(resolved)) return Option.none<string>()
