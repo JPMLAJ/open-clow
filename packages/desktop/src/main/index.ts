@@ -32,6 +32,7 @@ import {
   spawnLocalServer,
   type SidecarListener,
 } from "./server"
+import { setupTrayAndLifecycle } from "./tray"
 import { setupAutoUpdater, showUpdaterDialog } from "./updater"
 import { safeWebContentsURL } from "./window-state"
 import {
@@ -394,6 +395,7 @@ const main = Effect.gen(function* () {
       },
     })
   }
+  setupTrayAndLifecycle()
 })
 
 Effect.runFork(main)
