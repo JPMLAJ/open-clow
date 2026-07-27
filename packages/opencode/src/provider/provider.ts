@@ -98,6 +98,16 @@ function googleVertexAnthropicBaseURL(project: string | undefined, location: str
   return `https://aiplatform.${location}.rep.googleapis.com/v1/projects/${project}/locations/${location}/publishers/anthropic/models`
 }
 
+// "global", "us", and "eu" are multi-region locations that resolve via the
+// bare aiplatform.googleapis.com host; only single-region locations (e.g.
+// "us-central1") use a location-prefixed host.
+const VERTEX_MULTI_REGIONS = new Set(["global", "us", "eu"])
+
+function googleVertexEndpoint(location: string) {
+  if (VERTEX_MULTI_REGIONS.has(location)) return "aiplatform.googleapis.com"
+  return `${location}-aiplatform.googleapis.com`
+}
+
 type BundledSDK = {
   languageModel(modelId: string): LanguageModelV3
   chat?: (modelId: string) => LanguageModelV3
@@ -519,7 +529,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       return {
         autoload: true,
         vars(_options: Record<string, any>) {
-          const endpoint = location === "global" ? "aiplatform.googleapis.com" : `${location}-aiplatform.googleapis.com`
+          const endpoint = googleVertexEndpoint(location)
           return {
             ...(project && { GOOGLE_VERTEX_PROJECT: project }),
             GOOGLE_VERTEX_LOCATION: location,
@@ -1680,6 +1690,21 @@ const layer = Layer.effect(
             typeof options.location === "string" ? options.location : undefined,
           )
           if (baseURL) options.baseURL = baseURL
+        }
+
+        if (
+          model.providerID === "google-vertex" &&
+          model.api.npm === "@ai-sdk/google-vertex" &&
+          !options.baseURL &&
+          !options.apiKey &&
+          typeof options.project === "string"
+        ) {
+          // @ai-sdk/google-vertex's own baseURL default only special-cases
+          // "global", producing an invalid "us-aiplatform.googleapis.com" /
+          // "eu-aiplatform.googleapis.com" host for continental multi-regions;
+          // compute the correct host ourselves instead of relying on it.
+          const location = typeof options.location === "string" ? options.location : "us-central1"
+          options.baseURL = `https://${googleVertexEndpoint(location)}/v1beta1/projects/${options.project}/locations/${location}/publishers/google`
         }
 
         if (model.providerID === "google-vertex" && !model.api.npm.includes("@ai-sdk/openai-compatible")) {
