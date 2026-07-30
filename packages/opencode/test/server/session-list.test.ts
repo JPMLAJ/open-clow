@@ -1,11 +1,12 @@
 import { afterEach, describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Session as SessionNs } from "@/session/session"
-import { disposeAllInstances, provideInstance, TestInstance } from "../fixture/fixture"
+import { disposeAllInstances, provideInstance, TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { mkdir } from "fs/promises"
 import path from "path"
 import { SessionTable } from "@opencode-ai/core/session/sql"
@@ -14,9 +15,10 @@ import { testEffect } from "../lib/effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 
 const layer = (experimentalWorkspaces: boolean) =>
-  AppNodeBuilder.build(LayerNode.group([Database.node, SessionNs.node, SessionProjector.node]), [
-    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalWorkspaces })],
-  ])
+  AppNodeBuilder.build(
+    LayerNode.group([CrossSpawnSpawner.node, Database.node, SessionNs.node, SessionProjector.node]),
+    [[RuntimeFlags.node, RuntimeFlags.layer({ experimentalWorkspaces })]],
+  )
 const it = testEffect(layer(false))
 const itWorkspaces = testEffect(layer(true))
 
@@ -239,6 +241,27 @@ describe("session.list", () => {
 
         expect(ids).toContain(root.id)
         expect(ids).not.toContain(child.id)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "filters by projectID when projectID is provided",
+    () =>
+      Effect.gen(function* () {
+        const second = yield* tmpdirScoped({ git: true })
+
+        const first = yield* withSession({ title: "first-project-root" })
+        const firstChild = yield* withSession({ title: "first-project-child", parentID: first.id })
+        const other = yield* withSession({ title: "other-project-root" }).pipe(provideInstance(second))
+
+        const ids = (yield* SessionNs.Service.use((session) =>
+          session.list({ projectID: first.projectID, roots: true }),
+        )).map((session) => session.id)
+
+        expect(ids).toContain(first.id)
+        expect(ids).not.toContain(firstChild.id)
+        expect(ids).not.toContain(other.id)
       }),
     { git: true },
   )
