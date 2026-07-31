@@ -16,6 +16,7 @@ import { Format } from "../format"
 import { InstanceState } from "@/effect/instance-state"
 import { Snapshot } from "@/snapshot"
 import { assertExternalDirectoryEffect } from "./external-directory"
+import { alwaysPattern } from "./permission"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Bom from "@/util/bom"
 
@@ -99,10 +100,11 @@ export const EditTool = Tool.define(
                 contentOld = ""
                 contentNew = next.text
                 diff = trimDiff(createTwoFilesPatch(filePath, filePath, contentOld, contentNew))
+                const relPath = path.relative(instance.worktree, filePath)
                 yield* ctx.ask({
                   permission: "edit",
-                  patterns: [path.relative(instance.worktree, filePath)],
-                  always: ["*"],
+                  patterns: [relPath],
+                  always: alwaysPattern(relPath),
                   metadata: {
                     filepath: filePath,
                     diff,
@@ -142,10 +144,11 @@ export const EditTool = Tool.define(
                   normalizeLineEndings(contentNew),
                 ),
               )
+              const relPath = path.relative(instance.worktree, filePath)
               yield* ctx.ask({
                 permission: "edit",
-                patterns: [path.relative(instance.worktree, filePath)],
-                always: ["*"],
+                patterns: [relPath],
+                always: alwaysPattern(relPath),
                 metadata: {
                   filepath: filePath,
                   diff,
