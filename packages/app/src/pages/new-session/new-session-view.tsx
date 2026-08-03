@@ -61,6 +61,7 @@ export function NewSessionView(props: {
                       branch={props.workspace.bar.branch()}
                       onChange={props.workspace.selection.set}
                       onDone={props.input.restoreFocus}
+                      onViewAll={props.workspace.project.openAll}
                     />
                   </Show>
                 </div>
