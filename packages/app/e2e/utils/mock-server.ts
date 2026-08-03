@@ -306,7 +306,12 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
       if (!pageData.cursor) return json(route, pageData.items)
       const cursor = `cursor_${++nextCursor}`
       cursors.set(cursor, pageData.cursor)
-      return json(route, pageData.items, { "x-next-cursor": cursor })
+      const next = new URL(url)
+      next.searchParams.delete("after")
+      next.searchParams.delete("oldest")
+      next.searchParams.set("limit", limit.toString())
+      next.searchParams.set("before", cursor)
+      return json(route, pageData.items, { "x-next-cursor": cursor, Link: `<${next.toString()}>; rel="next"` })
     }
 
     if (url.port === targetPort && targetPort !== appPort) return json(route, {})
@@ -429,7 +434,7 @@ function json(route: Route, body: unknown, headers?: Record<string, string>, sta
     contentType: "application/json",
     headers: {
       "access-control-allow-origin": "*",
-      "access-control-expose-headers": "x-next-cursor",
+      "access-control-expose-headers": "Link, X-Next-Cursor",
       ...headers,
     },
     body: JSON.stringify(body ?? null),

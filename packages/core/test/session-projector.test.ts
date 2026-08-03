@@ -165,6 +165,96 @@ describe("SessionProjector", () => {
     }).pipe(Effect.provide(sessionsLayer)),
   )
 
+  it.effect("returns bounded page context and revert preview in durable sequence order", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: Project.ID.global,
+          slug: "test",
+          directory: "/project",
+          title: "test",
+          version: "test",
+        })
+        .run()
+        .pipe(Effect.orDie)
+      const events = yield* EventV2.Service
+      const first = SessionMessage.ID.make("msg_z_first")
+      const assistant = SessionMessage.ID.make("msg_a_assistant")
+      const second = SessionMessage.ID.make("msg_0_second")
+      const later = Array.from({ length: 100 }, (_, index) =>
+        SessionMessage.ID.make(`msg_later_${index.toString().padStart(3, "0")}`),
+      )
+
+      yield* events.publish(SessionEvent.Prompted, {
+        sessionID,
+        messageID: first,
+        timestamp: created,
+        prompt: Prompt.make({ text: "first" }),
+        delivery: "steer",
+      })
+      yield* events.publish(SessionEvent.Step.Started, {
+        sessionID,
+        assistantMessageID: assistant,
+        timestamp: created,
+        agent: "build",
+        model,
+      })
+      yield* events.publish(SessionEvent.Prompted, {
+        sessionID,
+        messageID: second,
+        timestamp: created,
+        prompt: Prompt.make({ text: "second" }),
+        delivery: "steer",
+      })
+      yield* Effect.forEach(later, (messageID, index) =>
+        events.publish(SessionEvent.Prompted, {
+          sessionID,
+          messageID,
+          timestamp: created,
+          prompt: Prompt.make({ text: `later ${index}` }),
+          delivery: "steer",
+        }),
+      )
+      yield* events.publish(SessionEvent.RevertEvent.Staged, {
+        sessionID,
+        timestamp: created,
+        revert: { messageID: first, files: [] },
+      })
+
+      const sessions = yield* SessionV2.Service
+      const page = yield* sessions.messagePage({ sessionID, limit: 1, order: "desc", includeRevert: true })
+
+      expect(page.data.map((message) => message.id)).toEqual([later.at(-1)!])
+      expect(page.context.map((message) => message.id)).toEqual([first])
+      expect(page.revert).toMatchObject({
+        messageID: first,
+        userCount: 102,
+        nextMessageID: second,
+        continuationMessageID: later[98],
+        hasMore: true,
+      })
+      expect(page.revert?.items.map((item) => item.id)).toEqual([first, second, ...later.slice(0, 98)])
+
+      yield* db.delete(SessionMessageTable).where(eq(SessionMessageTable.id, first)).run().pipe(Effect.orDie)
+      const error = yield* sessions
+        .messagePage({ sessionID, limit: 1, order: "desc", includeRevert: true })
+        .pipe(Effect.flip)
+      expect(error).toMatchObject({
+        _tag: "Session.MessageNotFoundError",
+        sessionID,
+        messageID: first,
+      })
+    }).pipe(Effect.provide(sessionsLayer)),
+  )
+
   it.effect("marks an inbox row promoted with the Prompted event sequence", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service
