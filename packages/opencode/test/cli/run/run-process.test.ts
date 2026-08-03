@@ -7,6 +7,7 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { reply } from "../../lib/llm-server"
 import { cliIt } from "../../lib/cli-process"
+import { testProviderConfig } from "../../lib/test-provider"
 
 describe("opencode run (non-interactive subprocess)", () => {
   // Happy path: prompt completes, output reaches stdout, process exits 0.
@@ -273,6 +274,63 @@ describe("opencode run (non-interactive subprocess)", () => {
         opencode.expectExit(explicitlyDenied, 0)
         expect(explicitlyDenied.stdout).toContain("continued after explicit denial")
         expect(yield* Effect.promise(() => Bun.file(`${home}/explicitly-denied`).exists())).toBe(false)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "answers permission requests from nested Task sessions",
+    ({ home, llm, opencode }) =>
+      Effect.gen(function* () {
+        yield* llm.push(
+          reply().tool("task", {
+            description: "delegate once",
+            prompt: "Delegate the marker file to another agent.",
+            subagent_type: "nested",
+          }),
+          reply().tool("task", {
+            description: "delegate twice",
+            prompt: "Create the nested marker file.",
+            subagent_type: "nested",
+          }),
+          reply().tool("bash", {
+            command: `touch ${JSON.stringify(`${home}/nested-approved`)}`,
+            description: "Create the nested marker",
+          }),
+          reply().text("grandchild completed"),
+          reply().text("child completed"),
+          reply().text("root completed"),
+        )
+
+        const result = yield* opencode.run("delegate this task twice", {
+          extraArgs: ["--auto"],
+          timeoutMs: 30_000,
+          env: {
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+              ...testProviderConfig(llm.url),
+              // Required: the default of 1 stops the child from delegating, so
+              // the bash permission would come from the child and the test would
+              // never exercise a grandchild at all.
+              subagent_depth: 2,
+              permission: { task: "allow", bash: "ask" },
+              agent: {
+                nested: {
+                  description: "Delegates nested test work.",
+                  mode: "subagent",
+                  permission: { task: "allow", bash: "ask" },
+                },
+              },
+            }),
+          },
+        })
+
+        opencode.expectExit(result, 0)
+        expect(yield* Effect.promise(() => Bun.file(`${home}/nested-approved`).exists())).toBe(true)
+        // Only a grandchild is ever prompted with the second delegation, so its
+        // presence proves the permission came from depth 2 rather than the child.
+        const inputs = JSON.stringify(yield* llm.inputs)
+        expect(inputs).toContain("Create the nested marker file.")
+        expect(inputs).not.toContain("depth limit")
       }),
     60_000,
   )

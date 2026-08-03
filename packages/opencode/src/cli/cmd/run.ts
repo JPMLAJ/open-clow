@@ -25,6 +25,7 @@ import { Filesystem } from "@/util/filesystem"
 import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
 import { FormatError, FormatUnknownError } from "../error"
 import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { DescendantFetchError, fetchDescendantIDs, replyPermission, resolveSessionTreeOwnership } from "./run/tree"
 
 type ModelInput = Parameters<OpencodeClient["session"]["prompt"]>[0]["model"]
 
@@ -697,123 +698,205 @@ export const RunCommand = effectCmd({
         async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
           const toggles = new Map<string, boolean>()
           let error: string | undefined
+          // `tree` is the transitive set of sessions under this run. It is
+          // the membership oracle for "should this permission prompt count
+          // as ours" — a nested subagent's permission event carries the
+          // deepest session's id, and equality against the root id would
+          // miss it.
+          //
+          // Maintenance:
+          //   - seeded with the entire descendant chain so attach mode
+          //     surfaces prompts pending from before the subscription;
+          //   - extended on `session.created`/`session.updated` whenever a
+          //     new session's parent is already in the tree;
+          //   - on out-of-order events (grandchild seen before parent),
+          //     `resolveSessionTreeOwnership` walks the chain via the SDK as a fallback.
+          const ancestryAbort = new AbortController()
+          const tree = new Set<string>([sessionID])
+          // Resolved in the background. Awaiting it here would delay the `/event`
+          // subscription below by a round trip, and that route has no replay, so
+          // anything published in the gap — including the `session.status: idle`
+          // this loop breaks on — would be lost.
+          const seeded = fetchDescendantIDs(client, sessionID, { signal: ancestryAbort.signal })
+            .catch((error) => {
+              UI.error(
+                `failed to seed complete session tree; permission ancestry will be checked on demand (${String(error)})`,
+              )
+              return new Set<string>(error instanceof DescendantFetchError ? error.partial.map((item) => item.id) : [])
+            })
+            .then((ids) => {
+              for (const id of ids) tree.add(id)
+            })
+          const pendingPermissions = new Map<string, Promise<void>>()
 
-          for await (const event of events.stream) {
-            if (
-              event.type === "message.updated" &&
-              event.properties.sessionID === sessionID &&
-              event.properties.info.role === "assistant" &&
-              args.format !== "json" &&
-              toggles.get("start") !== true
-            ) {
-              UI.empty()
-              UI.println(`> ${event.properties.info.agent} · ${event.properties.info.modelID}`)
-              UI.empty()
-              toggles.set("start", true)
-            }
-
-            if (event.type === "message.part.updated") {
-              const part = event.properties.part
-              if (part.sessionID !== sessionID) continue
-
-              if (part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")) {
-                if (emit("tool_use", { part })) continue
-                if (part.state.status === "completed") {
-                  await tool(part)
-                  continue
-                }
-                await toolError(part)
-                UI.error(part.state.error)
+          try {
+            for await (const event of events.stream) {
+              if (event.type === "session.created" || event.type === "session.updated") {
+                const info = event.properties.info
+                if (info.parentID && tree.has(info.parentID)) tree.add(info.id)
               }
 
               if (
-                part.type === "tool" &&
-                part.tool === "task" &&
-                part.state.status === "running" &&
-                args.format !== "json"
+                event.type === "message.updated" &&
+                event.properties.sessionID === sessionID &&
+                event.properties.info.role === "assistant" &&
+                args.format !== "json" &&
+                toggles.get("start") !== true
               ) {
-                if (toggles.get(part.id) === true) continue
-                await tool(part)
-                toggles.set(part.id, true)
-              }
-
-              if (part.type === "step-start") {
-                if (emit("step_start", { part })) continue
-              }
-
-              if (part.type === "step-finish") {
-                if (emit("step_finish", { part })) continue
-              }
-
-              if (part.type === "text" && part.time?.end) {
-                if (emit("text", { part })) continue
-                const text = part.text.trim()
-                if (!text) continue
-                if (!process.stdout.isTTY) {
-                  process.stdout.write(text + EOL)
-                  continue
-                }
                 UI.empty()
-                UI.println(text)
+                UI.println(`> ${event.properties.info.agent} · ${event.properties.info.modelID}`)
                 UI.empty()
+                toggles.set("start", true)
               }
 
-              if (part.type === "reasoning" && part.time?.end && thinking) {
-                if (emit("reasoning", { part })) continue
-                const text = part.text.trim()
-                if (!text) continue
-                const line = `Thinking: ${text}`
-                if (process.stdout.isTTY) {
-                  UI.empty()
-                  UI.println(`${UI.Style.TEXT_DIM}\u001b[3m${line}\u001b[0m${UI.Style.TEXT_NORMAL}`)
-                  UI.empty()
-                  continue
+              if (event.type === "message.part.updated") {
+                const part = event.properties.part
+                if (part.sessionID !== sessionID) continue
+
+                if (part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")) {
+                  if (emit("tool_use", { part })) continue
+                  if (part.state.status === "completed") {
+                    await tool(part)
+                    continue
+                  }
+                  await toolError(part)
+                  UI.error(part.state.error)
                 }
-                process.stdout.write(line + EOL)
+
+                if (
+                  part.type === "tool" &&
+                  part.tool === "task" &&
+                  part.state.status === "running" &&
+                  args.format !== "json"
+                ) {
+                  if (toggles.get(part.id) === true) continue
+                  await tool(part)
+                  toggles.set(part.id, true)
+                }
+
+                if (part.type === "step-start") {
+                  if (emit("step_start", { part })) continue
+                }
+
+                if (part.type === "step-finish") {
+                  if (emit("step_finish", { part })) continue
+                }
+
+                if (part.type === "text" && part.time?.end) {
+                  if (emit("text", { part })) continue
+                  const text = part.text.trim()
+                  if (!text) continue
+                  if (!process.stdout.isTTY) {
+                    process.stdout.write(text + EOL)
+                    continue
+                  }
+                  UI.empty()
+                  UI.println(text)
+                  UI.empty()
+                }
+
+                if (part.type === "reasoning" && part.time?.end && thinking) {
+                  if (emit("reasoning", { part })) continue
+                  const text = part.text.trim()
+                  if (!text) continue
+                  const line = `Thinking: ${text}`
+                  if (process.stdout.isTTY) {
+                    UI.empty()
+                    UI.println(`${UI.Style.TEXT_DIM}\u001b[3m${line}\u001b[0m${UI.Style.TEXT_NORMAL}`)
+                    UI.empty()
+                    continue
+                  }
+                  process.stdout.write(line + EOL)
+                }
               }
-            }
 
-            if (event.type === "session.error") {
-              const props = event.properties
-              if (props.sessionID !== sessionID || !props.error) continue
-              let err = String(props.error.name)
-              if ("data" in props.error && props.error.data && "message" in props.error.data) {
-                err = String(props.error.data.message)
+              if (event.type === "session.error") {
+                const props = event.properties
+                if (props.sessionID !== sessionID || !props.error) continue
+                let err = String(props.error.name)
+                if ("data" in props.error && props.error.data && "message" in props.error.data) {
+                  err = String(props.error.data.message)
+                }
+                error = error ? error + EOL + err : err
+                if (emit("error", { error: props.error })) continue
+                UI.error(err)
               }
-              error = error ? error + EOL + err : err
-              if (emit("error", { error: props.error })) continue
-              UI.error(err)
-            }
 
-            if (
-              event.type === "session.status" &&
-              event.properties.sessionID === sessionID &&
-              event.properties.status.type === "idle"
-            ) {
-              break
-            }
+              if (
+                event.type === "session.status" &&
+                event.properties.sessionID === sessionID &&
+                event.properties.status.type === "idle"
+              ) {
+                break
+              }
 
-            if (event.type === "permission.asked") {
-              const permission = event.properties
-              if (permission.sessionID !== sessionID) continue
+              if (event.type === "permission.asked") {
+                const permission = event.properties
+                // Tree membership covers any depth; we still honor "not ours"
+                // for prompts that belong to a parallel run on the same
+                // server instance. If a grandchild's `session.created` race
+                // arrived before this permission, fall back to an SDK ancestry
+                // walk so we don't silently drop our own prompt.
+                if (pendingPermissions.has(permission.id)) continue
+                const task = (async () => {
+                  // The seed may still be in flight, and it is what makes an
+                  // already-pending prompt from before the subscription ours.
+                  await seeded
+                  const ownership = tree.has(permission.sessionID)
+                    ? ({ type: "owned" } as const)
+                    : await resolveSessionTreeOwnership(client, tree, permission.sessionID, {
+                        signal: ancestryAbort.signal,
+                        onUnknown: (retry) => {
+                          if (retry.attempt !== 1 && retry.attempt % 5 !== 0) return
+                          UI.error(
+                            `permission ownership unresolved; retrying ${permission.id} in ${retry.retryIn}ms (${String(retry.error)})`,
+                          )
+                        },
+                      })
+                  if (ownership.type === "foreign" || ownership.type === "cancelled") return
+                  if (ownership.type === "exhausted") {
+                    // A cycle or deleted parent never resolves, and the server
+                    // waits on an untimed deferred, so reject rather than hang.
+                    UI.error(
+                      `permission ancestry unresolvable for ${permission.id}; rejecting (${String(ownership.error)})`,
+                    )
+                    await replyPermission(client, { requestID: permission.id, reply: "reject" })
+                    return
+                  }
 
-              if (auto) {
-                await client.permission.reply({
-                  requestID: permission.id,
-                  reply: "once",
+                  // Auto-accept/reject behaviour applies to every descendant
+                  // because they are all part of this run.
+                  if (auto) {
+                    await replyPermission(client, {
+                      requestID: permission.id,
+                      reply: "once",
+                    })
+                    return
+                  }
+
+                  UI.println(
+                    UI.Style.TEXT_WARNING_BOLD + "!",
+                    UI.Style.TEXT_NORMAL +
+                      `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); auto-rejecting`,
+                  )
+                  await replyPermission(client, {
+                    requestID: permission.id,
+                    reply: "reject",
+                  })
+                })().catch((failure) => {
+                  const message = `failed to route permission ${permission.id}: ${String(failure)}`
+                  error = error ? error + EOL + message : message
+                  UI.error(message)
                 })
-              } else {
-                UI.println(
-                  UI.Style.TEXT_WARNING_BOLD + "!",
-                  UI.Style.TEXT_NORMAL +
-                    `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); auto-rejecting`,
-                )
-                await client.permission.reply({
-                  requestID: permission.id,
-                  reply: "reject",
+                const pending = task.finally(() => {
+                  if (pendingPermissions.get(permission.id) === pending) pendingPermissions.delete(permission.id)
                 })
+                pendingPermissions.set(permission.id, pending)
               }
             }
+          } finally {
+            ancestryAbort.abort()
+            await Promise.allSettled(pendingPermissions.values())
           }
           return error
         }
