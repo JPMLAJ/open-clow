@@ -194,7 +194,9 @@ export function fromPromise(plugin: Plugin) {
                               ),
                             ),
                           refresh:
-                            refresh === undefined ? undefined : (credential) => Effect.promise(() => refresh(credential)),
+                            refresh === undefined
+                              ? undefined
+                              : (credential) => Effect.promise(() => refresh(credential)),
                         })
                       },
                       remove: draft.method.remove,
@@ -265,6 +267,20 @@ export function fromPromise(plugin: Plugin) {
           session: {
             hook: (name, callback) =>
               register(host.session.hook(name, (event) => Effect.promise(() => Promise.resolve(callback(event))))),
+            http: (middleware) =>
+              register(
+                host.session.http((event, input, next) =>
+                  Effect.tryPromise({
+                    try: (signal) =>
+                      Promise.resolve(
+                        middleware(event, new Request(input, { signal }), (request) =>
+                          Effect.runPromiseWith(context)(next(new Request(request, { signal })), { signal }),
+                        ),
+                      ),
+                    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+                  }),
+                ),
+              ),
             create: (input) =>
               run(
                 host.session.create(
