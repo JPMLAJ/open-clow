@@ -1271,18 +1271,7 @@ function turnTokenToolSummary(tool: SessionMessageAssistantTool) {
 function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
   const theme = useTheme()
   const shortcut = Keymap.useShortcut("session.background")
-  const visible = createMemo(() => {
-    const current = props.messages.findLast(
-      (message): message is SessionMessageAssistant => message.type === "assistant" && !message.time.completed,
-    )
-    return (
-      current?.content.some((part) => {
-        if (part.type !== "tool" || part.state.status !== "running") return false
-        const display = toolDisplay(part.name)
-        return display === "shell" || display === "subagent"
-      }) ?? false
-    )
-  })
+  const visible = createMemo(() => hasBackgroundableTool(props.messages))
   return (
     <Show when={visible() && shortcut()}>
       {(value) => (
@@ -1293,6 +1282,19 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
         </box>
       )}
     </Show>
+  )
+}
+
+export function hasBackgroundableTool(messages: SessionMessageInfo[]) {
+  const current = messages.findLast(
+    (message): message is SessionMessageAssistant => message.type === "assistant" && !message.time.completed,
+  )
+  return (
+    current?.content.some((part) => {
+      if (part.type !== "tool" || part.state.status !== "running" || part.state.input.background === true) return false
+      const display = toolDisplay(part.name)
+      return display === "shell" || display === "subagent"
+    }) ?? false
   )
 }
 
